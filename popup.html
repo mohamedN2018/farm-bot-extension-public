@@ -32,6 +32,14 @@
       <span id="coinsInfo"></span>
       <span id="sceneInfo"></span>
     </div>
+    <div class="focus-row agent-only">
+      <span class="focus-label">التركيز</span>
+      <div class="seg wide-seg" id="focusSel">
+        <button data-v="balanced">⚖️ متوازن</button><button data-v="crops">🌾 الزراعة</button><button data-v="production">⚙️ المكن والحيوانات</button>
+      </div>
+    </div>
+    <p class="muted small agent-only" id="focusHelp"></p>
+    <p class="small agent-only" id="campaignInfo" hidden></p>
   </section>
 
   <div class="actions">
@@ -56,10 +64,20 @@
       <div class="bar"><div id="goalBar" class="bar-fill"></div></div>
       <div class="goal-meta"><span id="goalCoinsTxt">—</span><span id="goalEta"></span></div>
     </div>
+    <h3>📋 الخطة دلوقتي</h3>
+    <div id="planInfo" class="muted small">—</div>
+    <h3>🔭 الكشّاف (الوكيل التاني: السوق، الطلبات، الجيران، الأحداث، الخضرة)</h3>
+    <div id="scoutInfo" class="muted small">—</div>
     <div class="stats">
       <div class="stat"><b id="bCoins">—</b><span>فلوسك</span></div>
       <div class="stat"><b id="bRate">—</b><span>🪙 في الساعة</span><small>آخر 3 ساعات</small></div>
     </div>
+    <h3>📒 أرقام المزرعة (كل المزارع): اللي هيخلص الأول فوق</h3>
+    <table class="econ ledger">
+      <thead><tr><th>الصنف</th><th>عندك</th><th>بيتاكل/س</th><th>بيتعمل/س</th><th>يكفي</th></tr></thead>
+      <tbody id="ledgerTable"><tr><td colspan="5" class="empty">—</td></tr></tbody>
+    </table>
+    <p class="muted small">الأرقام اللي الوكيل بيحسب بيها: الاستهلاك والإنتاج في الساعة لو كل حاجة شغالة، من كل المزارع اللي شافها. ⏸ = المخزن مليان منه فوقّف إنتاجه.</p>
     <h3>أربح بذور دلوقتي (ربح ÷ الوقت لحد الحصاد الفعلي)</h3>
     <table class="econ">
       <thead><tr><th>البذرة</th><th>ربح</th><th>تجهز</th><th>🪙/س</th></tr></thead>
@@ -72,18 +90,13 @@
       <thead><tr><th>الحاجة</th><th>سعر</th><th>🪙/س</th><th>يرجّع في</th></tr></thead>
       <tbody id="investTable"><tr><td colspan="4" class="empty">—</td></tr></tbody>
     </table>
-    <div id="aiPlan" class="ai-plan" hidden>
-      <div class="ai-head">🎓 كتيّب الوكيل (من تدريب الـ AI) <small id="aiWhen"></small></div>
-      <div id="aiSummary"></div>
-      <ul id="aiNotes"></ul>
-    </div>
     <h3>🚜 مزارعك (بيروح للي فيها شغل)</h3>
     <div id="scenesBoard" class="muted small">—</div>
     <h3>🫙 المجفف (المحاصيل المائية)</h3>
     <div id="dryInfo" class="muted small">—</div>
     <h3>🧱 محتاج من المواد</h3>
     <div id="needsInfo" class="muted small">—</div>
-    <h3>⚙️ مكن ممكن تعمل منتج أربح (غيّرها إنت من اللعبة)</h3>
+    <h3>⚙️ مكن ممكن تعمل منتج أربح</h3>
     <div id="machineTips" class="muted small">—</div>
     <h3>📦 لسه تحت حد المخزون</h3>
     <div id="stockInfo" class="muted small">—</div>
@@ -91,6 +104,17 @@
     <div id="inventoryInfo" class="muted small">—</div>
     <h3>آخر قرارات</h3>
     <ul id="decisions" class="items log"><li class="empty">لسه ما أخدش قرارات</li></ul>
+    <h3>📊 حصيلة كل يوم (آخر 14 يوم)</h3>
+    <table class="econ">
+      <thead><tr><th>اليوم</th><th>الفلوس</th><th>🌾 حصاد</th><th>🌱 زراعة</th><th>🧺 جمع</th></tr></thead>
+      <tbody id="dayTable"><tr><td colspan="5" class="empty">—</td></tr></tbody>
+    </table>
+    <h3>📜 السجل الكامل</h3>
+    <p class="muted small" id="logInfo">—</p>
+    <div class="btn-row">
+      <button id="logSave" class="btn small-btn">💾 نزّل السجل</button>
+      <button id="logClear" class="btn small-btn">🗑 امسحه</button>
+    </div>
   </section>
 
   <!-- harvest -->
@@ -161,6 +185,19 @@
     <label class="row-toggle manual-only">⚙️ المكن <span class="switch"><input type="checkbox" id="doMachines" checked /><span class="slider"></span></span></label>
     <label class="row-toggle manual-only">🌱 الزراعة <span class="switch"><input type="checkbox" id="doPlant" checked /><span class="slider"></span></span></label>
 
+    <h3 class="agent-only">🎚 التركيز</h3>
+    <label class="row-toggle agent-only">يبدّل لوحده: يبدأ حملة زراعة لما المخزون ينزل، ويرجع لما يكمل
+      <span class="switch"><input type="checkbox" id="focusAuto" checked /><span class="slider"></span></span></label>
+    <label class="row-toggle agent-only">يبدأ الحملة لما محصول بيتاكل ينزل تحت
+      <span class="num-wrap"><input type="number" id="focusLowPct" min="1" max="90" value="20" /> % من حدّه</span></label>
+    <label class="row-toggle agent-only">الحملة توصّل كل محصول لـ
+      <span class="num-wrap"><input type="number" id="campaignTarget" min="0" step="500" value="6000" /></span></label>
+    <label class="row-toggle agent-only">في حملة الزراعة: يجمّع بس، ومايأكّلش الحيوانات ولا يعبّي المكن
+      <span class="switch"><input type="checkbox" id="focusPause" /><span class="slider"></span></span></label>
+    <p class="muted small agent-only">🌾 حملة الزراعة بتوصّل <b>كل</b> محصول لحد الحملة بالترتيب (ممكن تاخد أسابيع، والمدة المتوقعة مكتوبة في أول شاشة): اللي المزرعة بتاكله وقرب يخلص، وبعده اللي ممكن حاجة تاكله، وبعده الباقي.
+      الحملة بتتصرف من فلوسك على البذور ومابتبيعش من الحظيرة علشانها؛ لو عاوز حد أدنى للفلوس حطه في "يحتفظ دايماً بفلوس".
+      بتخلص لما كل المزارع توصل، وساعتها بيرجع للوضع اللي كان عليه.</p>
+
     <h3>💰 البيع من الحظيرة</h3>
     <label class="row-toggle manual-only">يبيع لوحده لما يحتاج فلوس
       <span class="switch"><input type="checkbox" id="sellOn" checked /><span class="slider"></span></span></label>
@@ -172,7 +209,7 @@
     <label class="row-toggle">يحتفظ دايماً بفلوس
       <span class="num-wrap"><input type="number" id="sellReserve" min="0" step="1000" value="0" /> 🪙</span></label>
     <p class="muted small agent-only">الوكيل بيبيع <b>المنتجات النهائية بس</b> (اللي بتطلع من المكن والحيوانات ومفيش حاجة بتستهلكها) فوق حد المخزون.
-      الزرع والخامات أصول: مش بتتباع أبداً، إلا الزرع اللي محدش بيستهلكه في حالة اضطرارية لفلوس الزراعة.</p>
+      الزرع والخامات أصول: مش بتتباع أبداً، إلا الزرع اللي محدش بيستهلكه في حالة اضطرارية لفلوس الزراعة (وفي حملة الزراعة ولا حتى ده).</p>
     <p class="muted small manual-only">بيبيع بس اللي مزرعتك بتنتجه، ومش بيلمس اللي المكن والحيوانات محتاجاه ولا الحاجات اللي إنت قافلها في الحظيرة.</p>
     <button id="sellNow" class="btn small">💰 بيع دلوقتي</button>
     <ul id="sellPlan" class="items"></ul>
@@ -203,54 +240,51 @@
     <label class="row-toggle">أوصل لـ
       <span class="num-wrap"><input type="number" id="goalCoins" min="1000" step="1000000" value="100000000" /> 🪙</span></label>
 
-    <div hidden>
-    <h3>🎓 مدرّب AI (بيذاكر اللعبة ويعلّم الوكيل)</h3>
-    <p class="muted small">الـ AI مش بيلعب طول اليوم. الوكيل بيلف على كل مزارعك ويسجّل كل حاجة، وبعدها الـ AI بيذاكرها مرة واحدة ويكتب كتيّب الوكيل بيمشي عليه لوحده. بيتدرّب تاني بس لما اللعبة تتغيّر (مستوى جديد، مزرعة، مكنة أو بذرة جديدة).</p>
-    <label class="row-toggle">يدرّب الوكيل لوحده
-      <span class="switch"><input type="checkbox" id="llmOn" /><span class="slider"></span></span></label>
-    <div class="seg wide-seg" id="llmProvider">
-      <button data-v="ollama">💻 محلي (Ollama)</button><button data-v="anthropic">☁️ Anthropic (مدفوع)</button>
-    </div>
-    <div class="prov-ollama">
-      <label class="row-toggle">عنوان Ollama
-        <span class="num-wrap"><input type="text" id="llmUrl" value="http://localhost:11434" style="width:170px;direction:ltr" /></span></label>
-      <label class="row-toggle">النموذج
-        <span class="num-wrap"><input type="text" id="llmModel" value="qwen2.5:7b" list="llmModels" style="width:150px;direction:ltr" /><datalist id="llmModels"></datalist></span></label>
-      <p class="muted small">التثبيت مرة واحدة: شغّل <code>windows\install-ollama.ps1</code> (بيثبّت Ollama وينزّل النموذج ~4.7GB)، أو من ollama.com. مفيش داتا بتخرج من جهازك ومفيش فلوس.
-        لو عاوزه على سيرفر بتاعك: شغّل Ollama هناك بـ <code>OLLAMA_ORIGINS=*</code> وحط عنوانه هنا.</p>
-      <div class="row small">
-        <button id="llmTest" class="btn small-btn">🔌 اختبر الاتصال</button>
-        <button id="llmPull" class="btn small-btn">⬇️ نزّل النموذج</button>
-      </div>
-    </div>
-    <div class="prov-anthropic">
-      <label class="row-toggle">مفتاح API
-        <span class="num-wrap"><input type="password" id="llmKey" placeholder="sk-ant-…" style="width:150px" /></span></label>
-      <label class="row-toggle">النموذج
-        <span class="num-wrap"><select id="llmModelA">
-          <option value="claude-opus-5-5">Opus 5.5</option>
-          <option value="claude-sonnet-5-5">Sonnet 5.5</option>
-          <option value="claude-haiku-5-5">Haiku 5.5</option>
-        </select></span></label>
-      <p class="muted small">اختياري ومدفوع. المفتاح بيتحفظ على جهازك بس.</p>
-    </div>
-    <div id="trainInfo" class="muted small"></div>
-    <button id="llmNow" class="btn small">🎓 درّب الوكيل دلوقتي</button>
-    <div id="llmInfo" class="muted small"></div>
-    <div id="llmError" class="warn"></div>
-    </div>
+    <h3>📋 الخطط (من الصفر للهدف)</h3>
+    <label class="row-toggle">الوكيل يمشي بخطة حسب فلوسه
+      <span class="switch"><input type="checkbox" id="planOn" checked /><span class="slider"></span></span></label>
+    <label class="row-toggle">خطة 📈 التوسع تبدأ عند
+      <span class="num-wrap"><input type="number" id="planGrowPct" min="1" max="99" value="10" /> % من الهدف</span></label>
+    <label class="row-toggle">خطة 🏦 التجميع تبدأ عند
+      <span class="num-wrap"><input type="number" id="planBankPct" min="1" max="99" value="50" /> % من الهدف</span></label>
+    <p class="muted small">🆘 <b>الإنقاذ</b> (فلوسك أقل من تمن بذور يوم): كل الفلوس لحاجة المكن والحيوانات بالترتيب، مخزون يوم واحد، والمنتجات بتتباع أول بأول،
+      واللي في الحظيرة زيادة عن أكل 3 أيام بيتباع لحد ما يبقى معاك تمن بذور 3 أيام.
+      🌱 <b>البناء</b> (لحد تمن بذور 10 أيام): مخزون يومين، من غير حملة زراعة ولا حد الـ 5000.
+      ⚙️ <b>الإنتاج</b>: أرقامك في المخزون والبيع بترجع زي ما هي. 📈 و 🏦 بنسبة من الهدف.
+      لو قفلتها، الوكيل يمشي بأرقامك من أول يوم حتى لو مفيش فلوس.</p>
 
+    <h3>🌿 المزرعة المائية</h3>
+    <label class="row-toggle">يزرع للخضرة ويبدّلها في بيت التجفيف لحد ما التوسيع الجاي يتغطى
+      <span class="switch"><input type="checkbox" id="waterGreen" checked /><span class="slider"></span></span></label>
+    <label class="row-toggle">هدف الخضرة (0 = اللي اللعبة طالباه للتوسيع الجاي)
+      <span class="num-wrap"><input type="number" id="greenGoal" min="0" step="1000" value="0" /> 🌿</span></label>
+    <p class="muted small">اللي الحيوانات المائية بتاكله بيتنشّف للحظيرة (على قد الخطة)، وباقي الأرض المائية بتتزرع بالمحصول اللي بيجيب أكتر خضرة في اليوم ويتبدّل.
+      لما الخضرة تكفي، الأرض بترجع للأربح. التوسيع نفسه بإيدك: الوكيل مابيصرفش خضرة.</p>
+
+
+    <h3>🛡 الوضع الحذر</h3>
+    <label class="row-toggle">يشتغل بسرعة لاعب عادي، وبزراير اللعبة نفسها بس
+      <span class="switch"><input type="checkbox" id="careful" checked /><span class="slider"></span></span></label>
+    <p class="muted small">وهو شغال: السرعة "عادي" مهما اخترت تحت، ومابيصنعش في محل تنسيق الزهور، ومابيسجّلش دخول حدث الخريف،
+      ومابيبعتش طلبات للجيران. التلاتة دول الإضافة بتكمّل الطلب فيهم بنفسها بدل زرار اللعبة، فهم أول حاجة ممكن تبوظ لو اللعبة اتحدّثت.
+      ده بيقلّل الخطر ومابيلغيهوش: أي بوت ممكن يتكشف، ومفيش ضمان ضد الحظر.</p>
 
     <h3>🚀 إمكانيات الوكيل</h3>
     <label class="row-toggle">🫙 يفضّي المجفف لوحده (يبيع المائي، وينشّف اللي المكن محتاجاه)
       <span class="switch"><input type="checkbox" id="fDryer" checked /><span class="slider"></span></span></label>
     <label class="row-toggle">🎁 يصرف هدايا العملات من صندوق الهدايا
       <span class="switch"><input type="checkbox" id="fGiftCoins" checked /><span class="slider"></span></span></label>
-    <label class="row-toggle">📬 البريد كل 5 دقايق (اقبل وأرسل الكل) + هدية الدخول اليومي + طلب سياج أبيض / فطيرة فراولة من الجيران يوم ويوم
+    <label class="row-toggle">📬 البريد كل 5 دقايق (اقبل وأرسل الكل) + هدية الدخول اليومي
       <span class="switch"><input type="checkbox" id="fSocial" checked /><span class="slider"></span></span></label>
-    <label class="row-toggle">💐 المحلات: يزرع خامات المحلات الأوتوماتيك (الحلويات، التجميل، المائي) ويصنع في محل تنسيق الزهور لما يكسب
+    <label class="row-toggle">🙏 يطلب من كل الجيران كل يوم: اللي ناقص للمكن والحيوانات الأول، وبعده المخازن وباقي المباني، وبعده أي هدية تحت الحد، وبعدهم السياج الأبيض / فطيرة الفراولة — بيوصل لناس حقيقية، ومقفول في الوضع الحذر
+      <span class="switch"><input type="checkbox" id="fAskNeighbors" checked /><span class="slider"></span></span></label>
+    <label class="row-toggle">🙏 يطلب لحد ما يبقى في الهدايا من كل صنف (0 = مايطلبش للاكتفاء)
+      <span class="num-wrap"><input type="number" id="askMin" min="0" step="50" value="100" /></span></label>
+    <label class="row-toggle">🙏 يسمح بطلبات الجيران حتى والوضع الحذر شغال (الباقي يفضل مقفول)
+      <span class="switch"><input type="checkbox" id="askInCareful" /><span class="slider"></span></span></label>
+    <label class="row-toggle">💐 المحلات: يزرع خامات المحلات الأوتوماتيك (الحلويات، التجميل، المائي) ويصنع في محل تنسيق الزهور لما يكسب (الصناعة مقفولة في الوضع الحذر)
       <span class="switch"><input type="checkbox" id="fCrafts" checked /><span class="slider"></span></span></label>
-    <label class="row-toggle">🎃 الأحداث (الأجزاء الببلاش بس): يأكّل الوزة الذهبية ويكسر البيض، وتسجيل دخول حدث الخريف
+    <label class="row-toggle">🎃 الأحداث (الأجزاء الببلاش بس): يأكّل الوزة الذهبية ويكسر البيض، وتسجيل دخول حدث الخريف (التسجيل مقفول في الوضع الحذر)
       <span class="switch"><input type="checkbox" id="fEvents" checked /><span class="slider"></span></span></label>
     <label class="row-toggle">🔁 يغيّر منتج المكن للي المزرعة محتاجاه أو الأربح
       <span class="switch"><input type="checkbox" id="fMachineSwitch" checked /><span class="slider"></span></span></label>
@@ -264,9 +298,10 @@
     <h3>📦 المخزون</h3>
     <label class="row-toggle">يخلّي من كل حاجة على الأقل
       <span class="num-wrap"><input type="number" id="stockTarget" min="0" step="100" value="5000" /></span></label>
-    <label class="row-toggle">ويبيع الزيادة فوق
-      <span class="num-wrap"><input type="number" id="stockSurplus" min="0" step="500" value="5000" /></span></label>
-    <p class="muted small">جزء من الأرض الفاضية بيتزرع بالحاجات اللي لسه تحت الحد. اللي المكن والحيوانات بيستهلكوه كتير حدّه بيبقى أكبر (كفاية 24 ساعة) عشان ما يتزرعش كل شوية.</p>
+    <label class="row-toggle">يوقّف إنتاج أي خامة لما مخزونها يوصل
+      <span class="num-wrap"><input type="number" id="stockMax" min="0" step="1000" value="10000" /></span></label>
+    <p class="muted small">الحد الأول هو هدف المخزون في الأيام العادية (حملة الزراعة ليها حدّها في "🎚 التركيز"): اللي المكن والحيوانات بيستهلكوه كتير حدّه بيبقى أكبر (كفاية 3 أيام).
+      الحد التاني للخامات اللي بتفضل في الحظيرة (بيض، حليب، طحين...): لما توصله، الحيوان أو المكنة اللي بتعملها مابتتأكّلش لحد ما المخزون ينزل للنص، فأكلها بيروح لحاجة ناقصة. المنتجات اللي بتتباع مالهاش حد.</p>
 
     <h3>😴 الاستراحة</h3>
     <label class="row-toggle">يرتاح زي البني آدم
@@ -283,6 +318,7 @@
       <span class="seg" id="botSpeed">
         <button data-v="turbo">🚀 أقصى</button><button data-v="fast">⚡ سريع</button><button data-v="normal">🐢 عادي</button>
       </span></label>
+    <p class="muted small" id="speedNote" hidden>🛡 الوضع الحذر شغال: السرعة "عادي" دلوقتي.</p>
 
     <h3>اختصارات</h3>
     <p class="muted"><kbd>Alt+Shift+F</kbd> دورة كاملة &nbsp; <kbd>Alt+Shift+S</kbd> إيقاف</p>

@@ -114,7 +114,7 @@ kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5p
 .switch.big .slider::before { width: 22px; height: 22px; top: 3px; right: 3px; }
 .switch.big input:checked + .slider { background: #fff; }
 .switch.big input:checked + .slider::before { background: var(--primary); transform: translateX(-22px); }
-.num-wrap input { width: 54px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); text-align: center; }
+.num-wrap input { width: 72px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); text-align: center; }
 
 /* lists */
 .items { list-style: none; margin: 0 0 6px; padding: 0; max-height: 170px; overflow: auto; }
@@ -170,6 +170,9 @@ summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .smart-box .items { max-height: 130px; }
 .small { font-size: 11px; }
 .num-wrap input[type=time] { width: 92px; }
+/* amounts (coins, stock): room for 9 digits */
+.num-wrap input[step] { width: 116px; }
+.num-wrap input[type=number] { direction: ltr; }
 
 .meta-row { display: flex; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 11px; color: var(--muted); }
 .meta-row:empty { display: none; }
@@ -196,13 +199,14 @@ body:not(.agent-mode) .agent-only { display: none !important; }
 .bar-fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--primary-2), var(--primary)); transition: width .4s; }
 .goal-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
 
-.ai-plan { background: var(--primary-soft); border-radius: 12px; padding: 10px; margin-bottom: 10px; font-size: 12px; }
-.ai-plan[hidden] { display: none; }
-.ai-head { font-weight: 700; margin-bottom: 4px; }
-.ai-head small { color: var(--muted); font-weight: 400; margin-inline-start: 6px; }
-.ai-plan ul { margin: 6px 0 0; padding-inline-start: 18px; }
-.ai-plan li { margin: 2px 0; }
-
-body:not(.prov-anthropic) .prov-anthropic { display: none; }
-body.prov-anthropic .prov-ollama { display: none; }
+.focus-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.focus-label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.focus-row .seg { flex: 1; margin-bottom: 0; }
+.focus-row .seg button { flex: 1; padding: 4px 4px; }
+#focusHelp { margin: 6px 0 0; }
+.btn-row { display: flex; gap: 8px; margin: 6px 0; }
+#campaignInfo { margin: 6px 0 0; color: var(--primary); }
+.ledger tr.low td { color: #d9534f; font-weight: 600; }
+.ledger tr.full td { color: var(--muted); }
+.ledger td:not(:first-child), .ledger th:not(:first-child) { white-space: nowrap; text-align: center; }
 code { font-size: 11px; background: var(--bg); border-radius: 4px; padding: 0 4px; direction: ltr; display: inline-block; }

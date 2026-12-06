@@ -2,11 +2,12 @@
 // Logs what the game sends/receives (WebSocket, fetch, XHR, postMessage) so we can
 // learn its data format. Read back by background.js via window.__fmProbeLog().
 (() => {
-  if (window.__fmProbeLog) return;
+  if (window.__fmProbe) return;
   // Only the game's own frame — never facebook.com itself (it carries personal data).
   if (!/^apps-\d+\.apps\.fbsbx\.com$|centurygames?\./i.test(location.hostname)) return;
 
   window.__fmBaseline = new Set(Object.keys(window));
+  window.__fmProbe = true;
 
   // ---- keep running in the background ----
   // Egret (egret.web.WebLifeCycleHandler) pauses the whole game on window "blur" and when the page is hidden
@@ -42,7 +43,24 @@
       const src = "setInterval(function(){postMessage(0)},33)";
       worker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
     } catch (e) { worker = null; }
-    window.__fmBgRunner = { worker: !!worker, since: Date.now(), ticks: 0, rescued: 0 };
+    window.__fmBgRunner = { worker: !!worker, since: Date.now(), ticks: 0, rescued: 0, errors: 0, errorLog: [] };
+    // An error inside one of the game's frames is the game's own. reportError() hands it to the page the way
+    // the browser would have (the game's file and line); throwing it again from here would blame this script.
+    const gameError = typeof window.reportError === "function" ? window.reportError.bind(window) : (e) => setTimeout(() => { throw e; });
+    // the last few uncaught errors of this frame (text and where), for the bot's status
+    window.addEventListener("error", (ev) => {
+      try {
+        const r = window.__fmBgRunner, text = String(ev.message || "").slice(0, 200);
+        r.errors++;
+        const old = r.errorLog.find((x) => x.text === text);
+        if (old) { old.n++; old.at = Date.now(); return; }
+        const stack = String((ev.error && ev.error.stack) || "").split("\n").slice(1, 7);
+        const where = (stack.length ? stack : [`${ev.filename}:${ev.lineno}`])
+          .map((l) => l.trim().replace(/[a-z-]+:\/\/[^\s)]*\//g, "")).join(" < ").slice(0, 700);
+        r.errorLog.push({ text, where, n: 1, at: Date.now() });
+        if (r.errorLog.length > 4) r.errorLog.shift();
+      } catch (e) {}
+    });
     const nativeRAF = window.requestAnimationFrame && window.requestAnimationFrame.bind(window);
     const nativeCAF = window.cancelAnimationFrame && window.cancelAnimationFrame.bind(window);
     const frames = new Map();
@@ -71,7 +89,7 @@
           for (const [id, f] of late) {
             frames.delete(id); nativeCAF && nativeCAF(f.nid);
             window.__fmBgRunner.rescued++;
-            try { f.cb(now); } catch (e) { setTimeout(() => { throw e; }); }
+            try { f.cb(now); } catch (e) { gameError(e); }
           }
         }
         // unthrottled timers for the bot
@@ -105,117 +123,4 @@
     };
   } catch (e) {}
 
-  const MAXLEN = 600, MAX_HTTP = 200, MAX_SAMPLES = 60, MAX_MSG = 40;
-  const SKIP = /\.(png|jpe?g|webp|gif|svg|mp3|ogg|wav|m4a|woff2?|ttf|css)(\?|$)/i;
-  const clean = (s) =>
-    String(s).replace(/((?:access_)?token|sig(?:nature)?|signed|fb_dtsg|lsd|session(?:_key)?|auth\w*|ticket|code|key)=([^&#"\s]+)/gi, "$1=***");
-  const hexAscii = (u8, total = u8.length) => {
-    const head = u8.slice(0, 64);
-    const hex = [...head].map((b) => b.toString(16).padStart(2, "0")).join(" ");
-    const txt = [...head].map((b) => (b > 31 && b < 127 ? String.fromCharCode(b) : ".")).join("");
-    return `[bin ${total}B] ${hex} | ${txt}`;
-  };
-  const preview = (d) => {
-    try {
-      if (d == null) return "";
-      if (typeof d === "string") return clean(d.slice(0, MAXLEN)) + (d.length > MAXLEN ? ` …(+${d.length - MAXLEN})` : "");
-      if (d instanceof ArrayBuffer) return hexAscii(new Uint8Array(d));
-      if (ArrayBuffer.isView(d)) return hexAscii(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
-      if (d instanceof Blob) return `[Blob ${d.size}B ${d.type}]`;
-      if (d instanceof FormData || d instanceof URLSearchParams) return preview(String(new URLSearchParams(d)));
-      return preview(JSON.stringify(d));
-    } catch {
-      return "[?]";
-    }
-  };
-
-  const sockets = [], http = [], messages = [];
-  let skippedAssets = 0;
-
-  // ---- WebSocket ----
-  const NativeWS = window.WebSocket;
-  if (NativeWS) {
-    function WS(url, protocols) {
-      const ws = protocols === undefined ? new NativeWS(url) : new NativeWS(url, protocols);
-      const rec = { url: clean(url), sent: 0, recv: 0, samples: [] };
-      sockets.push(rec);
-      const add = (dir, data) => {
-        rec[dir === ">" ? "sent" : "recv"]++;
-        if (rec.samples.length >= MAX_SAMPLES) return;
-        const i = rec.samples.push(`${dir} ${preview(data)}`) - 1;
-        if (data instanceof Blob)
-          data.slice(0, 64).arrayBuffer().then((b) => (rec.samples[i] = `${dir} ${hexAscii(new Uint8Array(b), data.size)}`));
-      };
-      const send = ws.send;
-      ws.send = function (d) { add(">", d); return send.call(this, d); };
-      ws.addEventListener("message", (e) => add("<", e.data));
-      return ws;
-    }
-    WS.prototype = NativeWS.prototype;
-    for (const k of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) WS[k] = NativeWS[k];
-    window.WebSocket = WS;
-  }
-
-  // ---- HTTP ----
-  const addHttp = (method, url, status, type, req, res) => {
-    url = String(url);
-    if (SKIP.test(url)) return void skippedAssets++;
-    if (http.length < MAX_HTTP) http.push({ method, url: clean(url).slice(0, 300), status, type, req: preview(req), res });
-  };
-  const bodyOf = (ct, len, read) => {
-    if (/javascript|wasm|image|audio|font/.test(ct)) return Promise.resolve(`[${ct}]`);
-    if (len > 1e6) return Promise.resolve(`[${ct} ${len}B]`);
-    return read();
-  };
-
-  const nativeFetch = window.fetch;
-  if (nativeFetch) {
-    window.fetch = function (input, init) {
-      const p = nativeFetch.apply(this, arguments);
-      const url = typeof input === "string" ? input : input?.url || String(input);
-      const method = init?.method || input?.method || "GET";
-      p.then((r) => {
-        const ct = r.headers.get("content-type") || "";
-        if (SKIP.test(url)) return addHttp(method, url, r.status, ct);
-        // Clone only when the body will really be read: an unread clone keeps the whole download in memory.
-        const len = Number(r.headers.get("content-length")) || 0;
-        if (http.length >= MAX_HTTP) return;
-        if (/javascript|wasm|image|audio|video|font/.test(ct) || len > 1e6 || (!len && !/json|text|xml/.test(ct)))
-          return addHttp(method, url, r.status, ct, init?.body, `[${ct || "?"}${len ? " " + len + "B" : ""}]`);
-        const c = r.clone();
-        bodyOf(ct, len, () =>
-          /json|text|xml/.test(ct) ? c.text().then(preview) : c.arrayBuffer().then(preview)
-        ).then((res) => addHttp(method, url, r.status, ct, init?.body, res), () => {});
-      }, () => {});
-      return p;
-    };
-  }
-
-  const XO = XMLHttpRequest.prototype.open, XS = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function (m, u) { this.__fm = { m, u }; return XO.apply(this, arguments); };
-  XMLHttpRequest.prototype.send = function (body) {
-    const info = this.__fm;
-    if (info) {
-      this.addEventListener("loadend", () => {
-        if (http.length >= MAX_HTTP) return;
-        try {
-          const ct = this.getResponseHeader("content-type") || "";
-          const t = this.responseType;
-          bodyOf(ct, 0, () => Promise.resolve(t === "" || t === "text" ? preview(this.responseText) : preview(this.response)))
-            .then((res) => addHttp(info.m, info.u, this.status, ct, body, res));
-        } catch {}
-      });
-    }
-    return XS.apply(this, arguments);
-  };
-
-  // ---- postMessage between frames (SDK <-> game) ----
-  addEventListener("message", (e) => {
-    if (messages.length < MAX_MSG) messages.push(`${clean(e.origin)}: ${preview(e.data)}`);
-  }, true);
-
-  Object.defineProperty(window, "__fmProbeLog", {
-    value: () => ({ sockets, http, messages, skippedAssets }),
-    configurable: true
-  });
 })();

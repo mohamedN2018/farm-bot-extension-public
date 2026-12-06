@@ -158,6 +158,8 @@ function renderBrain(st) {
       : "—";
     $("inventoryInfo").style.whiteSpace = "pre-line";
   }
+  renderLedger(b.ledger || []);
+  renderCampaign(b.focus === "crops" ? b.campaign : null);
   const scenes = st.scenes || [];
   const ago = (t) => !t ? "لسه ماشفتهاش" : `منذ ${Math.max(0, Math.round((Date.now() - t) / 60000))} د`;
   const inMin = (t) => t == null ? "—" : Math.max(0, Math.round((t * 1000 - Date.now()) / 60000)) + " د";
@@ -178,9 +180,50 @@ function renderBrain(st) {
     ? cons.map((c) => `${c.name}: ${c.missing.map((m) => `${m.name} ×${m.need}`).join("، ")}`).join("\n")
     : "✅ مفيش مبانٍ مستنية مواد";
   $("needsInfo").style.whiteSpace = "pre-line";
+  // the plan (which stage the farm is in) and what the second agent, the scout, saw
+  const n0 = (v) => Math.round(Number(v) || 0).toLocaleString("en-US");
+  const pl = b.plan;
+  $("planInfo").textContent = pl
+    ? `${pl.name} — ${pl.what}\nتمن بذور اليوم: ${n0(pl.bill)} 🪙 • مخزون ${pl.hours} ساعة من كل خامة` + (pl.keep ? ` • بيسيب ${n0(pl.keep)} 🪙 في الجيب` : "") +
+      `\nالخطة الجاية: ${pl.next.name} عند ${n0(pl.next.at)} 🪙 (فاضل ${n0(Math.max(0, pl.next.at - pl.coins))})`
+    : "الخطط مقفولة — الوكيل ماشي بأرقامك زي ما هي";
+  $("planInfo").style.whiteSpace = "pre-line";
+  const sc = st.scout, lines = [];
+  if (sc) {
+    const mk = sc.market;
+    const STATE = { ready: "✅ جاهز", kept: "🔒 عندك بس المكن محتاجاه", grow: "🌱 بيتزرع", making: "⚙️ بيتعمل عندك", cant: "❌ مفيش اللي يعمله" };
+    if (mk) {
+      lines.push(`🚚 السوق: ${mk.done}/${mk.crates} صندوق${mk.waiting ? " • مستني اللوحة الجاية" : mk.open ? "" : " • مقفول"}`);
+      for (const r of mk.rows) lines.push(`   ${r.name} ×${r.need} (عندك ${n0(r.have)}) ← ${n0(r.coins)} 🪙 — ${STATE[r.state] || r.state}`);
+    }
+    if (sc.trade) lines.push(`📦 طلبات تجارية مفتوحة: ${sc.trade}`);
+    const w = sc.water;
+    if (w) lines.push(`🌿 الخضرة: ${n0(w.have)}` + (w.goal ? ` من ${n0(w.goal.greenery)} لـ «${w.goal.title}»` + (w.pick ? ` — بيزرع ${w.pick.name} (~${n0(w.pick.perDay)}/يوم${w.days != null ? `، فاضل ~${w.days} يوم` : ""})` : "") : " — مفيش توسيع مستني خضرة") + ` • مستوى المياه ${w.level}`);
+    if (w && (w.shopsWaiting || []).length) lines.push(`   🏪 مستني لحد ما الخضرة تكمل: ${w.shopsWaiting.join("، ")} (محاصيله المائية بتتبدّل للخضرة بدل ما تتصنّع)`);
+    for (const e of sc.events || []) lines.push(`${e.name}: ${e.note}`);
+    const gf = sc.gifts;
+    if (gf) {
+      lines.push(`🙏 طلبات الجيران: ${gf.asking ? "شغالة" : "مقفولة (الوضع الحذر أو المفتاح)"} • ${gf.low} صنف تحت ${gf.min} في الهدايا` + (gf.lowest.length ? ` (${gf.lowest.map((x) => `${x.name} ${x.have}`).join("، ")})` : ""));
+      if (gf.last) lines.push(`   آخر مرة: ${gf.last.sent} جار — ${gf.last.items.map((x) => `${x.name} ×${x.n}`).join("، ")}`);
+      // the next round as the farm stands now, in the order it will be sent: machines and habitats, warehouses, other buildings, gifts, the player's items
+      const tag = (x) => (x.why === "need" ? ["🐄 مكن/حيوانات", "📦 مخازن", "🧱 مباني"][x.rank] || "🧱 مباني" : x.why === "fill" ? "🎁 هدايا" : "⭐ اليومي");
+      if (gf.next && gf.next.items.length) {
+        lines.push(`   الطلب الجاي${gf.next.tomorrow ? " (بكرة)" : ""} لـ ${gf.next.neighbors} جار، بالترتيب:`);
+        for (const t of [...new Set(gf.next.items.map(tag))]) lines.push(`      ${t}: ${gf.next.items.filter((x) => tag(x) === t).map((x) => `${x.name} من ${x.n} جار`).join("، ")}`);
+      }
+    }
+    const ask = (sc.build || []).filter((x) => x.askable);
+    const forWhat = (r) => ask.filter((x) => (x.rank ?? 2) === r).map((x) => `${x.name} ×${x.missing}`).join("، ");
+    if (forWhat(0)) lines.push(`🐄 ناقص للمكن والحيوانات (أول حاجة بتتطلب): ${forWhat(0)}`);
+    if (forWhat(1)) lines.push(`📦 ناقص للمخازن (بعدها): ${forWhat(1)}`);
+    if (forWhat(2)) lines.push(`🧱 ناقص لباقي المباني (بعدهم): ${forWhat(2)}`);
+    if ((sc.todo || []).length) lines.push("👉 عليك إنت:", ...sc.todo.map((x) => "   " + x));
+  }
+  $("scoutInfo").textContent = lines.length ? lines.join("\n") : "لسه مالفّش — بيلف بعد كل دورة للمزارع";
+  $("scoutInfo").style.whiteSpace = "pre-line";
   const tips = b.machineTips || [];
   $("machineTips").textContent = tips.length
-    ? tips.map((t) => `${t.machine}: دلوقتي ${t.now} ← الأفضل ${t.best} (+${t.gain} 🪙 لكل وحدة)`).join("\n")
+    ? tips.map((t) => `${t.machine}: دلوقتي ${t.now} ← الأفضل ${t.best} (+${t.gain} 🪙 لكل وحدة)`).join("\n") + "\nالوكيل بيغيّرها لوحده لما خامة المنتج الأربح تبقى زيادة في المخزن."
     : "✅ كل المكن على أفضل منتج ممكن";
   $("machineTips").style.whiteSpace = "pre-line";
   const low = b.stock || [];
@@ -214,99 +257,125 @@ function renderBrain(st) {
   }
 }
 
-// ---------- AI strategist ----------
-async function renderPlan(settings, llmError) {
-  const { botStatus, trainState } = await chrome.storage.local.get(["botStatus", "trainState"]);
-  const p = settings.playbook, k = botStatus && botStatus.know;
-  $("llmError").textContent = llmError || "";
-  const ago = (t) => { const m = Math.max(0, Math.round((Date.now() - t) / 60000)); return m < 90 ? `${m} د` : m < 2880 ? `${Math.round(m / 60)} س` : `${Math.round(m / 1440)} يوم`; };
-  let info = "";
-  if (trainState && trainState.running) info = `⏳ بيدرّب دلوقتي (من ${ago(trainState.startedAt)})… على جهاز من غير كارت شاشة ممكن ياخد كذا دقيقة`;
-  else if (!k) info = "الوكيل لسه مابعتش بيانات — افتح اللعبة";
-  else if (!k.complete) info = `👀 الوكيل شاف ${k.seen}/${k.of} مزارع — فاضل: ${(k.missing || []).join("، ")}. بعدها هيدرّب لوحده`;
-  else if (!p) info = "✅ الوكيل شاف كل المزارع — جاهز للتدريب";
-  else info = p.fp === k.fp ? `✅ متدرّب من ${ago(p.at)} — اللعبة ماتغيّرتش من ساعتها` : "🔄 اللعبة اتغيّرت من آخر تدريب — هيعيد التدريب قريب";
-  $("trainInfo").textContent = info;
-  $("aiPlan").hidden = true; // the AI trainer is off
-  if (!p || !p.book || true) return;
-  const b = p.book;
-  $("aiPlan").hidden = false;
-  $("aiWhen").textContent = `منذ ${ago(p.at)}` + (p.model ? ` • ${String(p.model).replace("claude-", "")}` : "");
-  $("aiSummary").textContent = b.summary || "";
-  const ul = $("aiNotes");
-  ul.innerHTML = "";
-  const li = (text, muted) => { const x = document.createElement("li"); x.textContent = text; if (muted) x.style.color = "var(--muted)"; ul.appendChild(x); };
-  for (const sc of b.scenes || []) {
-    const seeds = (sc.seedPlan || []).map((x) => `${x.seed} ${Math.round(x.share * 100)}%`).join("، ");
-    li(`🌱 ${sc.scene}: ${seeds || "أعلى ربح في الساعة"}${sc.why ? " — " + sc.why : ""}`);
-  }
-  for (const r of b.rules || []) li("📏 " + r);
-  // learning: the experiment running now and what earlier ones taught
-  const L = settings.learn || {};
-  const expTxt = (e) => !e ? "" : e.knob === "seed" ? `${e.seed} على نص الأرض الفاضية في ${e.scene}`
-    : e.knob === "fertilize" ? (e.value ? "تشغيل السماد" : "إيقاف السماد")
-    : `${{ stockTarget: "حد المخزون", orderMinRatio: "حد قبول الطلبات", sceneMinMin: "أقل قعدة في المزرعة (د)" }[e.knob] || e.knob} = ${e.value}`;
-  const n0 = (x) => (x == null ? "؟" : Math.round(x).toLocaleString("en-US"));
-  if (L.active) li(`🧪 بيجرب دلوقتي: ${expTxt(L.active.exp)} — من ${ago(L.active.startedAt)} (بيتحكم عليها بعد 3 ساعات شغل؛ قبلها ${n0(L.active.base)} 🪙/س)${L.active.exp.why ? " — " + L.active.exp.why : ""}`);
-  else if (L.next) li(`🧪 التجربة الجاية: ${expTxt(L.next)} (بتبدأ لما يتجمع 3 ساعات قياس)`);
-  for (const h of (L.history || []).slice(-5).reverse())
-    li(`${h.kept ? "✅ اتثبتت" : "↩️ اترجعت"}: ${expTxt(h.exp)} — ${n0(h.base)} ← ${n0(h.rate)} 🪙/س`, !h.kept);
-  for (const t of b.playerTodo || []) li("👤 عليك: " + t);
-  li([`الطلبات ≥ ×${b.orderMinRatio}`, `مخزون ${Number(b.stockTarget).toLocaleString("en-US")}`,
-    b.fertilize === false ? "السماد: مقفول" : "السماد: شغال", b.sceneMinMin ? `قعدة ${b.sceneMinMin} د` : "",
-    b.sellReserve ? "احتياطي " + Number(b.sellReserve).toLocaleString("en-US") : ""].filter(Boolean).join(" • "), true);
+// ---------- focus: what the agent leans to ----------
+const FOCUS_HELP = {
+  balanced: "⚖️ الافتراضي: الزرع الجاهز الأول، وبعده المكن والحيوانات، والأرض الفاضية لخامات اللي بيكسب.",
+  crops: "🌾 حملة زراعة: الزراعة أول حاجة، وكل محصول بيتزرع بالترتيب لحد ما يوصل حد الحملة، محتاجينه دلوقتي أو لأ. مفيش محصول بيتباع في الحملة.",
+  production: "⚙️ المكن والحيوانات بيتخدموا قبل الحقول ومابيستنوش الحصاد، والأرض كلها لخاماتهم، وبيروح للمزرعة اللي مكنها خلّص."
+};
+function renderFocus(v) {
+  v = FOCUS_HELP[v] ? v : "balanced";
+  for (const b of $("focusSel").children) b.classList.toggle("on", b.dataset.v === v);
+  $("focusHelp").textContent = FOCUS_HELP[v];
 }
-function renderProvider(v) {
-  document.body.classList.toggle("prov-anthropic", v === "anthropic");
-  for (const b of $("llmProvider").children) b.classList.toggle("on", b.dataset.v === v);
-}
-for (const b of $("llmProvider").children) {
-  b.onclick = () => {
-    renderProvider(b.dataset.v);
-    saveSettings({ llmProvider: b.dataset.v, llmModel: b.dataset.v === "anthropic" ? $("llmModelA").value : $("llmModel").value });
+for (const b of $("focusSel").children) {
+  b.onclick = async () => {
+    renderFocus(b.dataset.v);
+    // picking balanced / production also says where a campaign goes back to when it ends
+    saveSettings(b.dataset.v === "crops" ? { focus: "crops" } : { focus: b.dataset.v, focusHome: b.dataset.v });
+    toast("🎚 التركيز: " + b.textContent);
   };
 }
-$("llmKey").onchange = (e) => saveSettings({ llmKey: e.target.value.trim() });
-$("llmModel").onchange = (e) => saveSettings({ llmModel: e.target.value.trim() });
-$("llmModelA").onchange = (e) => saveSettings({ llmModel: e.target.value });
-$("llmUrl").onchange = (e) => saveSettings({ llmUrl: e.target.value.trim() });
-$("llmTest").onclick = async () => {
-  $("llmInfo").textContent = "⏳ بيختبر...";
-  const r = await send({ type: "llm-test" });
-  if (!r) return;
-  $("llmInfo").textContent = r.info;
-  if (r.models) { const dl = $("llmModels"); dl.innerHTML = ""; for (const m of r.models) dl.appendChild(new Option(m)); }
+
+// ---------- the numbers the agent goes by ----------
+const lasts = (h) => (h == null ? "—" : h < 48 ? h + " س" : Math.round(h / 24) + " يوم");
+function renderLedger(rows) {
+  const tb = $("ledgerTable");
+  tb.innerHTML = "";
+  if (!rows.length) { tb.innerHTML = '<tr><td colspan="5" class="empty">الوكيل لسه بيجمّع الأرقام</td></tr>'; return; }
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    // under a day of stock: about to stop a machine or an animal
+    if (r.hours != null && r.hours < 24) tr.className = "low";
+    if (r.full) tr.className = "full";
+    for (const v of [r.name, n0(r.have), r.use || "—", r.make || "—", r.full ? "⏸ مليان" : lasts(r.hours)]) {
+      const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+}
+function renderCampaign(c) {
+  const el = $("campaignInfo");
+  el.hidden = !c;
+  if (!c) return;
+  const here = c.here || { crops: 0, plots: 0, next: [] };
+  const others = (c.farms || []).filter((f) => f.crops != null || !f.seen).map((f) => `${f.name}: ${f.seen ? f.crops + " محصول" : "لسه هيزورها"}`);
+  el.textContent = here.crops
+    ? `🌾 فاضل هنا ${here.crops} محصول (${n0(here.plots)} زرعة` + (here.days >= 1 ? `، حوالي ${n0(here.days)} يوم بأراضي المزرعة دي لوحدها` : "") + "): " + here.next.map((x) => `${x.name} ${n0(x.qty)}/${n0(x.target)}`).join(" • ") + (others.length ? "\n" + others.join(" • ") : "")
+    : "🌾 المزرعة دي كملت" + (others.length ? " — " + others.join(" • ") : "");
+  el.style.whiteSpace = "pre-line";
+}
+
+// ---------- day numbers and the full log ----------
+const n0 = (x) => Math.round(Number(x) || 0).toLocaleString("en-US");
+async function renderTrack() {
+  const { dayStats = {}, activityLog = [] } = await chrome.storage.local.get(["dayStats", "activityLog"]);
+  const tb = $("dayTable");
+  tb.innerHTML = "";
+  const days = Object.keys(dayStats).sort().reverse();
+  if (!days.length) tb.innerHTML = '<tr><td colspan="5" class="empty">لسه مفيش يوم كامل اتسجّل</td></tr>';
+  for (const day of days) {
+    const r = dayStats[day];
+    const diff = r.coinsStart && r.coinsEnd ? r.coinsEnd - r.coinsStart : null;
+    const tr = document.createElement("tr");
+    for (const v of [day.slice(5), diff == null ? "—" : (diff >= 0 ? "+" : "−") + n0(Math.abs(diff)), n0((r.harvested || 0) + (r.trees || 0)),
+      n0(r.planted), n0((r.collected || 0) + (r.mCollected || 0))]) {
+      const td = document.createElement("td"); td.textContent = v; tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  }
+  const first = activityLog[0], last = activityLog[activityLog.length - 1];
+  const when = (t) => new Date(t).toLocaleString("ar-EG", { day: "numeric", month: "numeric", hour: "numeric", minute: "2-digit" });
+  $("logInfo").textContent = activityLog.length
+    ? `${n0(activityLog.length)} قرار — من ${when(first.t)} لـ ${when(last.t)} (بيتحفظ آخر 1500)`
+    : "السجل فاضي لسه — كل قرار الوكيل بياخده هيتسجّل هنا بالوقت والمزرعة";
+}
+$("logSave").onclick = async () => {
+  const { activityLog = [] } = await chrome.storage.local.get("activityLog");
+  if (!activityLog.length) return toast("السجل فاضي", true);
+  const pad = (n) => String(n).padStart(2, "0");
+  const stamp = (t) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+  const text = activityLog.map((x) => `${stamp(x.t)}\t${x.scene || ""}\t${x.text}`).join("\r\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + text], { type: "text/plain;charset=utf-8" }));
+  a.download = `farm-bot-log-${stamp(Date.now()).slice(0, 10)}.txt`;
+  a.click();
+  toast("💾 اتحفظ في Downloads");
 };
-$("llmPull").onclick = async () => {
-  $("llmInfo").textContent = "⬇️ بينزّل النموذج (ممكن ياخد دقايق حسب النت)... سيب الإضافة مفتوحة";
-  const r = await send({ type: "llm-pull" });
-  $("llmInfo").textContent = r ? `✅ اتنزّل: ${r}` : $("llmInfo").textContent;
+$("logClear").onclick = async () => {
+  await chrome.storage.local.remove("activityLog");
+  renderTrack();
+  toast("🗑 السجل اتمسح");
 };
+
 // Claude access switch: on for 3 hours
 function renderDev(settings) {
   if (!$("devBridge")) return; // not in the standalone build
   const until = Number(settings.devBridgeUntil) || 0, on = until > Date.now();
   $("devBridge").checked = on;
+  $("devBridgeReadOnly").checked = settings.devBridgeReadOnly === true;
   $("devBridgeInfo").textContent = on
-    ? `✅ شغال — هيتقفل لوحده الساعة ${new Date(until).toLocaleTimeString("ar-EG", { hour: "numeric", minute: "2-digit" })}`
-    : "بيتقفل لوحده بعد 3 ساعات. بيشتغل بس مع برنامج Claude على نفس الجهاز (127.0.0.1)، ومفيش حاجة بتخرج بره.";
+    ? `✅ شغال (${settings.devBridgeReadOnly === true ? "قراءة بس" : "تحكم كامل"}) — هيتقفل لوحده الساعة ${new Date(until).toLocaleTimeString("ar-EG", { hour: "numeric", minute: "2-digit" })}`
+    : "مقفول. لما تفتحه بيتقفل لوحده بعد 3 ساعات.";
 }
-if ($("devBridge")) $("devBridge").onchange = (e) => saveSettings({ devBridgeUntil: e.target.checked ? Date.now() + 3 * 3600000 : 0 });
-
-$("llmNow").onclick = async () => {
-  toast("🎓 الـ AI بيذاكر اللعبة... ممكن ياخد دقايق، تقدر تقفل النافذة");
-  const r = await send({ type: "train" });
-  const { settings, llmError } = await chrome.storage.local.get(["settings", "llmError"]);
-  await renderPlan(settings || {}, llmError);
-  toast(r && r.error ? "⚠ " + r.error : r && r.book ? "✅ الوكيل اتدرّب — الكتيّب في تابة المخ" : "⚠ " + (llmError || "التدريب ماخلصش"), !(r && r.book));
-};
-
+if ($("devBridge")) {
+  $("devBridge").onchange = (e) => saveSettings({ devBridgeUntil: e.target.checked ? Date.now() + 3 * 3600000 : 0 });
+  $("devBridgeReadOnly").onchange = (e) => saveSettings({ devBridgeReadOnly: e.target.checked });
+  // "popup.html#reload", opened from this PC by tools/claude-bridge.js: loads the extension's new files while the
+  // access is on with control (a web page can't open an extension page, so only the PC's own user gets here)
+  if (location.hash === "#reload") chrome.storage.local.get("settings").then(({ settings = {} }) => {
+    if (Number(settings.devBridgeUntil) > Date.now() && settings.devBridgeReadOnly !== true) chrome.runtime.reload();
+    else document.title = "Farm Bot: وصول Claude مقفول";
+  });
+}
 
 // ---------- selling / farms / watchdog settings ----------
-const NUM_SETTINGS = { sellKeepMin: 30, sellMaxEach: 500, sellReserve: 0, sceneMinMin: 3, sceneMaxMin: 20, goalCoins: 100000000, stockTarget: 5000, stockSurplus: 5000, sellCashFloor: 2000000, sellBarnTrigger: 10000000 };
-const BOOL_SETTINGS = { sellOn: true, sellSurplus: true, scenesOn: true, watchdog: true, dailyReloadOn: true, fOrders: true, fShipOrders: true, fFertilize: true, fDryer: true, fGiftCoins: true, fSocial: true, fCrafts: true, fEvents: true, fMachineSwitch: true, llmOn: true };
+const NUM_SETTINGS = { sellKeepMin: 30, sellMaxEach: 500, sellReserve: 0, sceneMinMin: 3, sceneMaxMin: 20, goalCoins: 100000000, stockTarget: 5000, sellCashFloor: 2000000, sellBarnTrigger: 10000000, stockMax: 10000, focusLowPct: 20, campaignTarget: 6000, planGrowPct: 10, planBankPct: 50, greenGoal: 0, askMin: 100 };
+const BOOL_SETTINGS = { sellOn: true, sellSurplus: true, scenesOn: true, watchdog: true, dailyReloadOn: true, fOrders: true, fShipOrders: true, fFertilize: true, fDryer: true, fGiftCoins: true, fSocial: true, fCrafts: true, fEvents: true, fMachineSwitch: true, fAskNeighbors: true, careful: true, focusAuto: true, focusPause: false, planOn: true, waterGreen: true, askInCareful: false };
 for (const k in NUM_SETTINGS) $(k).onchange = (e) => saveSettings({ [k]: Math.max(0, Number(e.target.value) || 0) });
 for (const k in BOOL_SETTINGS) $(k).onchange = (e) => saveSettings({ [k]: e.target.checked });
+// careful mode decides the pace: say so next to the speed buttons
+const renderCareful = (settings) => { $("speedNote").hidden = settings.careful === false; };
 
 async function loadSellPlan() {
   const r = await send({ type: "farm", action: "sell-plan" });
@@ -345,7 +414,7 @@ $("botOn").onchange = async (e) => {
 };
 // ---------- smart planting ----------
 const MODE_HELP = {
-  agent: "🤖 بيحسب كل حاجة لوحده: الأول اللي المكن والحيوانات محتاجاه، والأرض الباقية بأعلى بذرة ربح في الساعة " +
+  agent: "🤖 بيحسب كل حاجة لوحده: الأول اللي المكن والحيوانات محتاجاه، وبعده مخزون خاماتهم، والباقي حسب التركيز اللي مختاره فوق " +
     "(وبيحسب إن المحصول اللي هيجهز وهو مستريح هيستنى لحد ما يرجع). البذرة اللي تحت مش بتتستخدم.",
   smart: "🧠 بيزرع اللي المكن والحيوانات محتاجاه (مكنة ← خاماتها ← … ← البذرة)، والأرض الباقية بالبذرة اللي تحت.",
   manual: ""
@@ -395,15 +464,17 @@ for (const b of $("botSpeed").children) {
 $("botInterval").onchange = (e) => saveSettings({ botInterval: Math.max(2, Number(e.target.value) || 5) });
 
 chrome.storage.onChanged.addListener(async (ch, area) => {
-  if (area !== "local" || !(ch.botStatus || ch.settings || ch.seedUsage || ch.trainState || ch.llmError)) return;
+  if (area === "local" && (ch.dayStats || ch.activityLog)) renderTrack();
+  if (area !== "local" || !(ch.botStatus || ch.settings || ch.seedUsage)) return;
   const { settings, botStatus, seedUsage: usage } = await getAll();
   if (ch.settings) {
     $("botOn").checked = botEnabled(settings);
     renderMode(settings.mode || "agent");
+    renderFocus(settings.focus);
+    renderCareful(settings);
     if ((settings.seedId || "") !== currentSeedId) { currentSeedId = settings.seedId || ""; renderSeedCard(); }
   }
   if (ch.seedUsage) { seedUsage = usage; if (!$("seedSheet").hidden) renderSeeds(); }
-  if (ch.settings || ch.llmError || ch.trainState || ch.botStatus) renderPlan(settings, (await chrome.storage.local.get("llmError")).llmError);
   if (ch.settings) renderDev(settings);
   renderBot(botStatus, botEnabled(settings));
 });
@@ -573,15 +644,11 @@ $("worldScan").onclick = () => saveReport("world-scan", "family-farm-world.json"
   renderSpeed(settings.botSpeed || "turbo");
   renderSeedMode(settings.seedMode || "agent");
   for (const k in NUM_SETTINGS) $(k).value = settings[k] ?? NUM_SETTINGS[k];
-  $("llmKey").value = settings.llmKey || "";
-  const prov = settings.llmProvider || "ollama";
-  renderProvider(prov);
-  $("llmUrl").value = settings.llmUrl || "http://localhost:11434";
-  if (prov === "anthropic") $("llmModelA").value = settings.llmModel || "claude-opus-5-5";
-  else $("llmModel").value = settings.llmModel || "qwen2.5:7b";
-  renderPlan(settings, (await chrome.storage.local.get("llmError")).llmError);
   renderDev(settings);
   for (const k in BOOL_SETTINGS) $(k).checked = settings[k] ?? BOOL_SETTINGS[k];
+  renderFocus(settings.focus);
+  renderCareful(settings);
+  renderTrack();
   $("restOn").checked = settings.restOn !== false;
   if (settings.restFrom) $("restFrom").value = settings.restFrom;
   if (settings.restTo) $("restTo").value = settings.restTo;

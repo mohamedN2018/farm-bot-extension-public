@@ -17,8 +17,12 @@
     if (!alive()) return shutdown();
     const { settings = {}, botStatus, farmMemory, lastReload } = await chrome.storage.local.get(["settings", "botStatus", "farmMemory", "lastReload"]);
     // the game went out of sync in the last 6 hours: no turbo for now
-    const desynced = lastReload && Date.now() - (lastReload.at || 0) < 6 * 3600000 && !/^(daily gift|quiet)$/.test(lastReload.why || "");
+    const desynced = lastReload && Date.now() - (lastReload.at || 0) < 6 * 3600000 && !/^(daily gift|quiet|first load)$/.test(lastReload.why || "");
     const speed = settings.botSpeed || "turbo";
+    // careful mode (on unless the player turns it off): the pace of a player's own taps, and only what the
+    // game's own buttons do. The parts where the extension fills in a request itself (floral crafting, the
+    // event sign-in) and the daily request to every neighbor stay off.
+    const careful = settings.careful !== false;
     // memory from before a reload / update: coin history, decisions, totals (max 1 day old)
     let memory = null;
     if (!memorySent && botStatus && Date.now() - (botStatus.updated || 0) < 24 * 3600000) {
@@ -37,9 +41,15 @@
         agent,
         botOn: agent ? !settings.paused : !!settings.botOn,
         interval: settings.botInterval || 5,
-        speed: speed === "turbo" && desynced ? "fast" : speed,
+        speed: careful ? "normal" : speed === "turbo" && desynced ? "fast" : speed,
+        // what the agent leans to: balanced (default) / crops (stock campaign) / production
+        focus: agent && ["crops", "production"].includes(settings.focus) ? settings.focus : "balanced",
+        focusAuto: settings.focusAuto !== false, // the agent may start / end a crops campaign by itself
+        focusLowPct: Number(settings.focusLowPct) || 20, // ...when an eaten crop falls under this share of its target
+        focusPause: !!settings.focusPause, // during a campaign: collect only, don't feed animals / refill machines
         seedMode: agent ? "agent" : settings.seedMode || "smart",
-        stock: { target: Number(settings.stockTarget) || 5000, share: settings.stockShare ?? 0.3 },
+        stock: { target: Number(settings.stockTarget) || 5000, share: settings.stockShare ?? 0.3, max: Number(settings.stockMax) || 10000,
+          campaign: Number(settings.campaignTarget) || 6000 }, // what a crops campaign brings every crop to
         sell: {
           on: agent || settings.sellOn !== false,
           keepMin: agent ? (Number(settings.stockTarget) || 5000) : settings.sellKeepMin ?? 30,
@@ -58,10 +68,13 @@
         },
         seedId: settings.seedId || "",
         goalCoins: Number(settings.goalCoins) || 100000000,
+        // the staged plan (rescue -> build -> produce -> grow -> bank): on unless turned off, and the two goal shares
+        plan: { on: settings.planOn !== false, growPct: Number(settings.planGrowPct) || 10, bankPct: Number(settings.planBankPct) || 50 },
+        // water farm: grow for greenery and trade it until the next expansion is covered (0 = the number the game asks for)
+        water: { green: settings.waterGreen !== false, greenGoal: Number(settings.greenGoal) || 0 },
+        askMin: Number(settings.askMin ?? 100) || 0, // neighbors are asked for every free gift held under this many
         gameFps: Number(settings.gameFps) || 0,
         orderMinRatio: Number(settings.orderMinRatio) || 1,
-        plan: null,
-        playbook: null, // the AI trainer is off: the bot goes by its own numbers
         features: {
           orders: settings.fOrders !== false,
           shipOrders: settings.fShipOrders !== false,
@@ -69,8 +82,11 @@
           dryer: settings.fDryer !== false,
           giftCoins: settings.fGiftCoins !== false,
           social: settings.fSocial !== false,
-          crafts: settings.fCrafts !== false,
+          // (the player may allow the daily neighbor requests alone while the rest of careful mode stays on)
+          askNeighbors: settings.fSocial !== false && settings.fAskNeighbors !== false && (!careful || settings.askInCareful === true),
+          crafts: settings.fCrafts !== false && !careful,
           events: settings.fEvents !== false,
+          eventSignIn: settings.fEvents !== false && !careful,
           machineSwitch: settings.fMachineSwitch !== false
         },
         farm: agent ? ALL : settings.farm || {}
@@ -82,6 +98,53 @@
     if (area === "local" && changes.settings) push().catch(() => {});
   };
 
+  // ---- what gets written to storage, and how often ----
+  // The engine reports about once a second while it works. Timers in a hidden tab are slowed down by
+  // Chrome, so nothing here waits on one: every write is decided when a message arrives.
+  // status: at most every 2 s, or right away when the bot turns on / off or moves to another job
+  let statusAt = 0, statusKey = "";
+  const saveStatus = async (st) => {
+    const key = `${st.on}|${st.phase}`;
+    if (Date.now() - statusAt < 2000 && key === statusKey) return;
+    statusAt = Date.now(); statusKey = key;
+    await chrome.storage.local.set({ botStatus: st });
+  };
+
+  // activity log: every decision the bot took, with its time and farm (the popup shows and downloads it)
+  const LOG_MAX = 1500;
+  let logBuf = [], logAt = Date.now();
+  const flushLog = async () => {
+    if (!logBuf.length || (logBuf.length < 10 && Date.now() - logAt < 5000)) return;
+    const add = logBuf; logBuf = []; logAt = Date.now();
+    const { activityLog = [] } = await chrome.storage.local.get("activityLog");
+    await chrome.storage.local.set({ activityLog: [...activityLog, ...add].slice(-LOG_MAX) });
+  };
+
+  // per-day numbers: coins at the start and end of the day and what the bot did (the last 14 days).
+  // The engine's totals only go up while a page lives; a drop means a new page, which starts a new baseline.
+  const dayKey = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+  let lastTotals = null, dayDelta = {}, dayAt = Date.now(), dayCoins = 0;
+  const trackDay = async (st) => {
+    const t = st.totals || {};
+    if (lastTotals) for (const k of Object.keys(t)) {
+      const d = (Number(t[k]) || 0) - (Number(lastTotals[k]) || 0);
+      if (d > 0) dayDelta[k] = (dayDelta[k] || 0) + d;
+    }
+    lastTotals = { ...t };
+    if (Number(st.coins) > 0) dayCoins = Number(st.coins);
+    if (Date.now() - dayAt < 60000) return;
+    dayAt = Date.now();
+    const add = dayDelta; dayDelta = {};
+    const { dayStats = {} } = await chrome.storage.local.get("dayStats");
+    const key = dayKey(Date.now());
+    const rec = dayStats[key] || { coinsStart: dayCoins || null, coinsEnd: dayCoins || null };
+    for (const [k, v] of Object.entries(add)) rec[k] = (rec[k] || 0) + v;
+    if (dayCoins) { rec.coinsEnd = dayCoins; if (!rec.coinsStart) rec.coinsStart = dayCoins; }
+    dayStats[key] = rec;
+    for (const k of Object.keys(dayStats).sort().slice(0, -14)) delete dayStats[k];
+    await chrome.storage.local.set({ dayStats });
+  };
+
   const onMessage = async (e) => {
     if (e.source !== window || !e.data) return;
     const d = e.data;
@@ -89,9 +152,30 @@
     try {
       if (d.__fmHello) return await push();
       if (d.__fmc !== channel) return;
-      if (d.kind === "status") await chrome.storage.local.set({ botStatus: d.status });
+      if (d.kind === "status") { await saveStatus(d.status); await trackDay(d.status); }
+      if (d.kind === "log" && d.entry) logBuf.push(d.entry);
+      await flushLog();
       if (d.kind === "reload") await chrome.runtime.sendMessage({ type: "reload-game", reason: d.reason }).catch(() => {});
+      // the game was open before the extension was installed: reload it once (at most every 6 hours, so a page
+      // where the keep-alive script can't load at all never ends up in a reload loop)
+      if (d.kind === "needProbe") {
+        const { probeReloadAt = 0 } = await chrome.storage.local.get("probeReloadAt");
+        if (Date.now() - probeReloadAt > 6 * 3600000) {
+          await chrome.storage.local.set({ probeReloadAt: Date.now() });
+          await chrome.runtime.sendMessage({ type: "reload-game", reason: "first load" }).catch(() => {});
+        }
+      }
       if (d.kind === "farmMemory" && d.memory) await chrome.storage.local.set({ farmMemory: d.memory });
+      // the agent starts a crops campaign (stock ran low) or ends one (every crop reached its target):
+      // the focus in the settings changes, so the popup shows it, and "focusHome" remembers where to go back to
+      if (d.kind === "focusSwitch") {
+        const { settings = {} } = await chrome.storage.local.get("settings");
+        const cur = ["crops", "production"].includes(settings.focus) ? settings.focus : "balanced";
+        if (settings.focusAuto !== false && (settings.mode || "agent") === "agent") {
+          if (d.to === "crops" && cur !== "crops") await chrome.storage.local.set({ settings: { ...settings, focus: "crops", focusHome: cur, focusAutoAt: Date.now() } });
+          if (d.to === "home" && cur === "crops") await chrome.storage.local.set({ settings: { ...settings, focus: settings.focusHome === "production" ? "production" : "balanced", focusAutoAt: Date.now() } });
+        }
+      }
       if (d.kind === "pick" || d.kind === "planted") {
         const id = String(d.kind === "pick" ? d.seed.id : d.seedId);
         const { settings = {}, seedUsage = {} } = await chrome.storage.local.get(["settings", "seedUsage"]);

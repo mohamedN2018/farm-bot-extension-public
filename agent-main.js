@@ -3,7 +3,7 @@
 // Settings arrive from agent-bridge.js via window.postMessage; status goes back the same way.
 (() => {
   if (!/^apps-\d+\.apps\.fbsbx\.com$/i.test(location.hostname)) return;
-  const VERSION = 43;
+  const VERSION = 61;
   if (window.__farmBot && window.__farmBot.version >= VERSION) return;
   // an older engine is running (extension was updated without F5): shut it down and take over
   if (window.__farmBot) {
@@ -27,7 +27,6 @@
   // if the game paused anyway (older page without the probe fix), wake it up
   const unpause = () => { if (safe(() => g.egret.ticker.isPaused)) safe(() => g.egret.lifecycle.onResume()); };
   const jitter = (ms) => ms * (0.75 + Math.random() * 0.5);
-  const randRange = (a, b) => a + Math.random() * (b - a);
 
   // ---------- save watch ----------
   // The game keeps every tap locally and sends them later to its server in one "execute_batch"
@@ -77,8 +76,9 @@
     };
     return w;
   })());
-  let lastTapAt = 0;
-  const unsaved = () => lastTapAt > 0 && saves.okSentAt < lastTapAt;
+  // (the time of the last tap is kept on the page's watcher, so an engine that takes over from an older one
+  // still knows about the taps that one made)
+  const unsaved = () => (saves.tapAt || 0) > 0 && saves.okSentAt < saves.tapAt;
   // true when everything we tapped reached the server (or nothing is pending)
   async function waitSaved(maxMs = 90000) {
     if (!unsaved()) return true;
@@ -97,12 +97,35 @@
     return !unsaved();
   }
 
+  // Before a reload asked from outside (the Claude bridge): the running cycle ends at its next step, no new one
+  // starts for a while, and this waits until the game has sent everything that was tapped to its server.
+  let holdUntil = 0;
+  async function settle(maxMs = 60000) {
+    const t0 = Date.now();
+    holdUntil = t0 + maxMs + 15000;
+    stopFlag = true;
+    while (busy && Date.now() - t0 < maxMs) await sleep(200);
+    stopFlag = false;
+    const saved = !busy && (await waitSaved(Math.max(1000, maxMs - (Date.now() - t0))));
+    if (!saved) holdUntil = 0; // not reloading after all: back to work
+    return { saved, seen: saves.seen, inflight: saves.inflight };
+  }
+
   let cfg = { botOn: false, interval: 5, seedId: "", farm: {} };
   let stopFlag = false, busy = false, loopRunning = false, manual = false;
   const emptyTotals = () => ({ harvested: 0, trees: 0, collected: 0, fed: 0, mCollected: 0, mRefilled: 0, planted: 0, sold: 0, earned: 0, orders: 0, fertilized: 0, social: 0, crafted: 0, events: 0 });
   const status = { on: false, phase: "idle", text: "", totals: emptyTotals(), warnings: [], counts: null, animals: [], machines: [],
     pageAt: Math.round(performance.timeOrigin || 0) }; // when this page was loaded (the watchdog's daily reload reads it)
   const opt = (k, def = true) => (cfg.farm && k in cfg.farm ? !!cfg.farm[k] : def);
+  // what the agent leans to (the player picks it, and the agent may switch by itself, see autoFocus):
+  // "balanced" = the default, "crops" = a campaign that brings every crop to its stock target,
+  // "production" = machines and animals are served first and never wait
+  // (a crops campaign builds stock nobody is waiting for: the plan puts it off until the farm can pay for it)
+  const focus = () => {
+    const f = cfg.agent && (cfg.focus === "crops" || cfg.focus === "production") ? cfg.focus : "balanced";
+    return f === "crops" && !tier().campaign ? "balanced" : f;
+  };
+  const FOCUS_NAME = { balanced: "⚖️ متوازن", crops: "🌾 الزراعة", production: "⚙️ المكن والحيوانات" };
 
   // ---------- game access ----------
   const stage = () => g.egret?.MainContext?.instance?.stage;
@@ -245,14 +268,15 @@
     const active = status.on || status.phase !== "idle";
     box.style.display = active ? "block" : "none";
     const who = cfg.agent ? "الوكيل" : "البوت";
-    box.querySelector(".h").textContent = status.phase === "rest" ? `😴 ${who} مستريح` : status.on ? `🤖 ${who} شغال` : "🤖 بيشتغل مرة واحدة";
+    box.querySelector(".h").textContent = status.phase === "rest" ? `😴 ${who} مستريح` : status.on ? `🤖 ${who} شغال${focus() !== "balanced" ? " • " + FOCUS_NAME[focus()] : ""}` : "🤖 بيشتغل مرة واحدة";
     const b = box.querySelector(".b");
     b.textContent = status.on ? "⏸ وقّف" : cfg.agent ? "▶ كمّل" : "▶ شغّل دايماً";
     const gr = status.brain && status.brain.goal;
     const goalLine = gr ? `🎯 ${fmt(gr.coins)} / ${fmt(gr.goal)} (${gr.pct.toFixed(2)}%)` +
       (gr.ratePerHour ? ` • ${gr.ratePerHour >= 0 ? "+" : ""}${fmt(gr.ratePerHour)}/س` : "") +
       (gr.etaDays != null && gr.etaDays < 3650 ? ` • باقي ~${gr.etaDays < 2 ? Math.round(gr.etaDays * 24) + " ساعة" : Math.round(gr.etaDays) + " يوم"}` : "") : "";
-    box.querySelector(".t").textContent = status.text + (goalLine ? "\n" + goalLine : "");
+    const planLine = status.plan ? `📋 الخطة: ${status.plan.name} ← ${status.plan.next.name} عند ${fmt(status.plan.next.at)}` : "";
+    box.querySelector(".t").textContent = status.text + (planLine ? "\n" + planLine : "") + (goalLine ? "\n" + goalLine : "");
     box.querySelector(".t").style.whiteSpace = "pre-line";
     box.querySelector(".w").textContent = status.warnings.slice(-2).join(" • ");
   };
@@ -303,7 +327,7 @@
     for (let t = 0; queueLen() >= maxQueue() && t < 150 && !stopped(); t++) await sleep(100);
     if (stopped()) return false;
     const r = tryDo(f);
-    if (r) lastTapAt = Date.now();
+    if (r) saves.tapAt = Date.now();
     await sleep(jitter(stepMs()));
     return r;
   }
@@ -348,27 +372,44 @@
     if (!force && used < max * 0.5 && power < maxPower - 10 && Date.now() - lastDryAt < 3 * 3600000) return false;
     const consumed = consumedAll(s), orders = orderNeed();
     const dry = {}, ferment = {};
-    let nDry = 0, nFerment = 0;
-    for (const c of crops) {
+    let nDry = 0, nFerment = 0, greenIn = 0;
+    // Trading gives the crop's coins back plus its greenery (DryMachineManager.trade_plant_all), drying sends it
+    // to the barn; both cost fire. The barn gets what the farms eat (the plan's hours of use) and what open orders
+    // ask for; the flat stock target of a "possible input" is left out while greenery is being saved, or
+    // thousands of a water crop would be dried for nobody. A crop the player locked in the barn is never traded.
+    const flat = tier().flat && !greenWanted() ? stockTarget() : 0;
+    const rows = crops.map((c) => {
       const id = Number(c.id), cfgc = itemCfg(id) || {};
-      const per = Number(cfgc.water_exp) || 1;
-      let qty = Math.min(Number(c.qty), Math.floor(power / per));
-      if (qty <= 0) break;
-      // the barn gets what machines eat (a day), what open orders ask for and the stock target of possible inputs;
-      // a crop the player locked in the barn is never sold; only the surplus is fermented (sold)
       const inBarn = Number(safe(() => lm().getStorageQtyById(id))) || 0;
-      const target = (consumed.has(id) ? Math.ceil(consumed.get(id) * STOCK_HOURS) : 0) + (orders.get(id) || 0) + (maybeInput(id) ? stockTarget() : 0);
-      const want = safe(() => lm().wareItemIsLocked(id)) ? qty : Math.max(0, target - inBarn);
-      const toBarn = Math.min(qty, want);
-      if (toBarn > 0) { dry[id] = toBarn; nDry += toBarn; }
-      if (qty - toBarn > 0) { ferment[id] = qty - toBarn; nFerment += qty - toBarn; }
-      power -= qty * per;
+      const target = (consumed.has(id) ? Math.ceil(consumed.get(id) * stockHours()) : 0) + (orders.get(id) || 0) + (maybeInput(id) ? flat : 0);
+      return { id, qty: Number(c.qty), per: Number(cfgc.water_exp) || 1, green: Number(cfgc.greenery) || 0,
+        want: safe(() => lm().wareItemIsLocked(id)) ? Number(c.qty) : Math.max(0, target - inBarn) };
+    });
+    // the fire may not cover everything: what the barn is short of first, then the most greenery per fire
+    rows.sort((a, b) => (b.want > 0) - (a.want > 0) || b.green / b.per - a.green / a.per);
+    for (const r of rows) {
+      const qty = Math.min(r.qty, Math.floor(power / r.per));
+      if (qty <= 0) continue;
+      const toBarn = Math.min(qty, r.want);
+      if (toBarn > 0) { dry[r.id] = toBarn; nDry += toBarn; }
+      if (qty - toBarn > 0) { ferment[r.id] = qty - toBarn; nFerment += qty - toBarn; greenIn += (qty - toBarn) * r.green; }
+      power -= qty * r.per;
     }
+    // Both functions end by refreshing the game's drying-house window (DryMachineController.updateDryMachine =
+    // dryView.upDatePower(), dryView.upDateCurrentPage()). A window the player hasn't opened since the page
+    // loaded has no pager yet, so that last line throws "reading 'totalPage'" when everything else is done:
+    // the request queued, the crops out, the fire cut, the coins and the greenery added (read live, 6 Dec).
+    // So what says whether it worked is the drying house's own count, not the throw.
+    const inDryer = () => (safe(() => dm.data.crops) || []).reduce((n, c) => n + (Number(c && c.qty) || 0), 0);
     const run = (action, ids, total) => tap(() => {
-      const p = { action, ids, x: dm.mapData.x, y: dm.mapData.y };
+      const p = { action, ids, x: dm.mapData.x, y: dm.mapData.y }, before = inDryer();
       g.NetUtils.enqueue(g.HttpConst.DRIER_MACHINE_BATCH, p);
-      if (action === "dry") dm.dry_plant_all({ data: { ids }, totalNum: total }, p);
-      else dm.trade_plant_all({ data: { ids }, totalNum: total }, p);
+      let err = null;
+      try {
+        if (action === "dry") dm.dry_plant_all({ data: { ids }, totalNum: total }, p);
+        else dm.trade_plant_all({ data: { ids }, totalNum: total }, p);
+      } catch (e) { err = e; }
+      if (inDryer() > before - total) throw err || new Error("المجفف ماطلّعش المحصول");
     });
     let did = false;
     if (nDry > 0) {
@@ -377,18 +418,20 @@
     }
     if (nFerment > 0) {
       const coinsIn = Object.entries(ferment).reduce((a, [id, n]) => a + sellValue(id) * n, 0);
-      step(`🫙 المجفف: بيبيع ${nFerment} (+${fmt(coinsIn)} 🪙)`, "dryer");
+      step(`🫙 المجفف: بيبدّل ${nFerment} (+${fmt(coinsIn)} 🪙، +${fmt(greenIn)} 🌿)`, "dryer");
       if (await run("ferment", ferment, nFerment)) {
         did = true;
         add(done, "earned", coinsIn); add(done, "sold", nFerment);
-        decide(`🫙 فضّيت المجفف: بعت ${nFerment} محصول مائي بـ ${fmt(coinsIn)} 🪙`);
+        const gg = safe(() => greenGoal());
+        decide(`🫙 فضّيت المجفف: بدّلت ${nFerment} محصول مائي بـ ${fmt(coinsIn)} 🪙 و ${fmt(greenIn)} 🌿 خضرة` +
+          (gg ? ` (الخضرة ${fmt(greenery())} من ${fmt(gg.greenery)} لـ «${gg.title}»)` : ""));
       }
     }
     if (did) { lastDryAt = Date.now(); await drain(() => true, 4000); }
     return did;
   }
 
-  async function harvestPlants(s, done, between, allowDryer = false) {
+  async function harvestPlants(s, done, between, allowDryer = false, every = 25) {
     const list = s.readyPlants;
     let dry = dryMachine(), dryFull = false;
     for (let i = 0; i < list.length; i++) {
@@ -409,12 +452,14 @@
       step(`🌾 بيحصد ${nameOf(p)} (${i + 1}/${list.length})`, "harvest");
       if (await tap(() => s.ctrl.harvestPlant(p))) add(done, "harvested");
       // a long harvest must not keep machines/animals waiting
-      if (between && i % 25 === 24) await between(i);
+      if (between && i % every === every - 1) await between(i);
     }
     if (list.length) {
       await drain(() => list.every((p) => !ok(p) || !ready(p)));
-      const after = scan();
-      if (after && after.readyPlants.length >= list.length) warn("الحصاد مش ماشي — ممكن المخزن مليان");
+      // the plants that were tapped are all still ripe after their taps went through: the game refused them.
+      // Counted on those plants only: on a farm where a few plots ripen every minute, new ripe ones show up
+      // meanwhile, and that isn't a harvest that stands still (seen live, 6 Dec: a false warning).
+      if (!dryFull && list.every((p) => ok(p) && ready(p))) warn("الحصاد مش ماشي — ممكن المخزن مليان");
     }
   }
 
@@ -457,8 +502,10 @@
   const workLog = new Map();
   const workKey = (o) => currentScene() + ":" + (o.map_unique_id ?? (o.x + "," + o.y));
   const markWork = (o) => workLog.set(workKey(o), serverNow());
+  // crops campaign with "don't feed" on: animals and machines are only collected, so the stock builds up faster
+  const pauseFeeding = () => focus() === "crops" && !!cfg.focusPause;
   const needsWork = (o, isMachine) =>
-    toCollect(o) > 0 || slotsOf(o, isMachine).some((sl) => sl.food && toFill(o, isMachine, sl) > 0);
+    toCollect(o) > 0 || (!pauseFeeding() && !overfull(o, isMachine) && slotsOf(o, isMachine).some((sl) => sl.food && toFill(o, isMachine, sl) > 0));
 
   // An animal whose product sells for less than its food, and that nothing on any farm (machine, animal,
   // craft shop) or any open order needs, only burns food: fed clover (20) -> honey (5). Checked live 17 Oct:
@@ -483,8 +530,43 @@
     wasteCache.set(key, { v, at: Date.now() });
     return v;
   }
-  const usefulAnimals = (s) => s.animals.filter((a) => !wasteful(a) && !seedFood(a));
+  // ---------- enough is enough ----------
+  // An input the barn is already full of is not made any more: its animals are not fed and its machines are not
+  // refilled until half of the pile is used up. Seen live 30 Nov: 14,000 eggs (36 days of use) while the hens
+  // kept eating the corn the barn was short of. Only things that STAY in the barn count (something on some farm
+  // can eat them); an end product is sold, its pile is income waiting for the sale.
+  // The limit: the player's "stop making" number, or 6 days of what the farms eat of it when that is more.
+  const stockMax = () => Math.max(stockTarget(), Number(cfg.stock?.max) || 10000);
+  const useOf = (id) => {
+    id = Number(id);
+    let total = 0;
+    for (const m of Object.values(sceneUse)) total += m.get(id) || 0;
+    for (const [sid, kn] of Object.entries(sceneKnow)) if (!sceneUse[sid]) for (const [x, v] of kn.useIds || []) if (Number(x) === id) total += Number(v) || 0;
+    return total;
+  };
+  const fullState = new Map(); // product id -> { on, cap, qty }
+  function fullOf(prod) {
+    prod = Number(prod);
+    if (!prod || !cfg.agent || !maybeInput(prod)) return null;
+    const qty = Number(safe(() => lm().getStorageQtyById(prod)));
+    if (!(qty >= 0)) return null;
+    const cap = Math.max(stockMax(), Math.ceil(useOf(prod) * STOCK_HOURS * 2));
+    const was = fullState.get(prod);
+    const on = was && was.on ? qty > cap / 2 : qty >= cap;
+    const st = { on, cap, qty };
+    fullState.set(prod, st);
+    return on ? st : null;
+  }
+  const madeBy = (o, isMachine) => Number([].concat(safe(() => o.configData.product) || [])[isMachine ? Number(o.selected_raw_material) || 0 : 0]) || 0;
+  const overfull = (o, isMachine) => fullOf(madeBy(o, isMachine));
+  const usefulAnimals = (s) => s.animals.filter((a) => !wasteful(a) && !seedFood(a) && !overfull(a, false));
+  const usefulMachines = (s) => s.machines.filter((m) => !overfull(m, true));
+  // what the producers paused that way eat: not planted for now, but still an input (never sold)
+  const pausedFoods = (s) => new Set([
+    ...s.animals.filter((a) => !wasteful(a) && !seedFood(a) && overfull(a, false)).map((a) => Number(safe(() => a.configData.raw_material)) || 0),
+    ...s.machines.filter((m) => overfull(m, true)).flatMap((m) => slotsOf(m, true).map((sl) => Number(sl.food) || 0))].filter(Boolean));
   let wasteNoted = 0;
+  const fullNoted = [0, 0];
 
   // Pass 1: collect every product of every object (exactly as many taps as products).
   // Pass 2: fill every object/slot up to its max (exactly as many taps as empty places).
@@ -517,14 +599,16 @@
       }
       if (withProducts.length) await drain(() => withProducts.every((o) => getP(o) === 0));
     }
-    if (opt(isMachine ? "machineRefill" : "animalFeed")) {
+    if (opt(isMachine ? "machineRefill" : "animalFeed") && !pauseFeeding()) {
       const filled = [];
-      const skipped = new Set();
+      const skipped = new Set(), fullSkipped = new Map();
       for (const o of list) {
         if (stopped()) return;
         await yieldToCrops();
         if (!isMachine && seedFood(o)) continue; // bees: they work off the crop growing on the farm
         if (!isMachine && wasteful(o)) { skipped.add(nameOf(o)); continue; }
+        const full = overfull(o, isMachine);
+        if (full) { fullSkipped.set(itemCfg(madeBy(o, isMachine))?.name || nameOf(o), full); continue; }
         for (const sl of slotsOf(o, isMachine)) {
           if (!sl.food) continue;
           const need = toFill(o, isMachine, sl);
@@ -549,6 +633,11 @@
       if (skipped.size && Date.now() - wasteNoted > 60 * 60000) {
         wasteNoted = Date.now();
         decide(`🚫 مابأكّلش ${[...skipped].join("، ")}: المنتج أرخص من الأكل ومحدش محتاجه — الأكل بيروح للي بيكسب`);
+      }
+      if (fullSkipped.size && Date.now() - fullNoted[isMachine ? 1 : 0] > 60 * 60000) {
+        fullNoted[isMachine ? 1 : 0] = Date.now();
+        decide(`⏸ وقّفت إنتاج ${[...fullSkipped].map(([name, x]) => `${name} (عندك ${fmt(x.qty)}، الحد ${fmt(x.cap)})`).join("، ")} — ` +
+          `المخزن مليان منه، وخاماته بتروح لحاجة تانية لحد ما ينزل للنص`);
       }
     }
   }
@@ -588,9 +677,22 @@
     if (lvl && (Number(c.level) || 0) > lvl) return null;
     return seedLocked(c, lvl) ? null : c;
   }
+  // The game's data comes in a few seconds after the farm is on the screen (seen live 6 Dec: the stage was there,
+  // Config.Store was still empty and the level 0). Whatever is read at that moment is empty, and a list kept from
+  // it left the first 10 minutes after every load with no seeds at all: nothing was planted for the machines and
+  // the free soil was filled with the most common crop (the list held only the seeds of the plants in the field).
+  // So the cycle waits for the data (gameLoaded), nothing read before the data was in is kept, and an empty list
+  // is looked up again every few seconds.
+  let loadedAt = 0;
+  const gameLoaded = () => {
+    const yes = playerLevel() > 0 && !!safe(() => { for (const k in g.Config.Store) return true; return false; });
+    if (yes && !loadedAt) loadedAt = Date.now() + 1; // (+1: a list read in the very millisecond before counts as old)
+    return yes;
+  };
+  const fresh = (at, filled, minutes = 10) => gameLoaded() && at >= loadedAt && Date.now() - at < (filled ? minutes * 60000 : 3000);
   function buyableSeeds(s) {
     const scene = Number(safe(() => g.GF.loginModel.AppData.scene_select)) || 0;
-    if (!seedCache || seedCacheScene !== scene || Date.now() - seedCacheAt > 10 * 60000) {
+    if (!seedCache || seedCacheScene !== scene || !fresh(seedCacheAt, seedCache.length > 0)) {
       const lvl = playerLevel();
       seedCache = allSeeds(s.plants).filter((c) =>
         c.map_object !== false && c.buyable !== false && Number(c.product) &&
@@ -647,9 +749,10 @@
   let floralPick = null, floralPickAt = 0;
   function floralTarget(s) {
     if (Date.now() - floralPickAt < 10 * 60000) return floralPick;
-    floralPickAt = Date.now();
     const seedOf = new Map();
     for (const c of safe(() => buyableSeeds(s)) || []) if (plantable(c)) seedOf.set(Number(c.product), c);
+    if (!seedOf.size) return floralPick; // the game's data isn't in yet
+    floralPickAt = Date.now();
     let best = null;
     for (const r of floralRecipes()) {
       const margin = sellValue(r.product) - recipeCost(r);
@@ -665,15 +768,23 @@
     floralPick = best;
     return best;
   }
+  // Water crops while greenery is being saved (seen live 6 Dec): the aqua shop's "Hawaii skirt" takes 10 watercress
+  // + 10 Indian lotus worth 1,450 coins and makes a skirt worth 1,464, at 40 of each an hour: more than the whole
+  // water farm grows. Traded in the drying house the same crops bring their 1,450 coins plus 140 greenery. So a
+  // recipe that eats a water crop waits until the greenery is saved (the scout says which ones wait).
+  let shopsWaiting = [];
   function shopConsumers(s, withFloral = true) {
-    const out = [];
+    const out = [], saving = greenWanted(), waiting = new Set();
     for (const r of autoRecipes()) {
       // what the shop really adds: product price minus its materials (checked live: most auto recipes add
       // only +100-300 coins/h), so their crops get their needs but not the free soil
       const v = Math.max(1, sellValue(r.product) - recipeCost(r)) / recipeHours(r), name = itemCfg(r.product)?.name || r.name;
+      if (saving && r.materials.some((m) => goesToDryer(m.id))) { waiting.add(name); continue; }
       for (const m of r.materials) out.push({ food: Number(m.id), qty: (Number(m.qty) || 0) * BUFFER_FILLS, name, value: v, perHour: (Number(m.qty) || 0) / recipeHours(r) });
     }
-    const f = withFloral ? safe(() => floralTarget(s)) : null;
+    shopsWaiting = [...waiting];
+    // (crafting off, the careful default: nothing makes that product, so nothing eats its materials)
+    const f = withFloral && feat("crafts") ? safe(() => floralTarget(s)) : null;
     if (f) for (const m of f.r.materials) out.push({ food: Number(m.id), qty: (Number(m.qty) || 0) * BUFFER_FILLS, name: f.name, value: f.value, perHour: (Number(m.qty) || 0) / f.hours });
     return out;
   }
@@ -721,7 +832,7 @@
     };
     const perHour = (o) => 1 / Math.max(1 / 60, (objSecs(o) || 3600) / 3600);
     for (const a of usefulAnimals(s)) addUp(safe(() => a.configData.raw_material), sellValue([].concat(safe(() => a.configData.product))[0]) * perHour(a), 0);
-    for (const m of s.machines) {
+    for (const m of usefulMachines(s)) {
       const made = [].concat(safe(() => m.configData.product) || [])[Number(m.selected_raw_material) || 0];
       for (const sl of slotsOf(m, true)) addUp(sl.food, sellValue(made) * perHour(m), 0);
     }
@@ -757,7 +868,7 @@
     const list = [...byProduct.entries()].map(([prod, seed]) => {
       const n = harvestNum.get(Number(seed.id)) || 1;
       const have = storageQty(s.ctrl, prod), qty = have === Infinity ? 0 : have;
-      const target = Math.ceil((use.get(prod) || 0) * STOCK_HOURS);
+      const target = Math.ceil((use.get(prod) || 0) * stockHours());
       return { seed, prod, n, qty, value: value.get(prod), room: Math.max(0, Math.ceil((target - qty - (growing.get(prod) || 0) * n) / n)) };
     }).sort((a, b) => b.value - a.value);
     const jobs = [];
@@ -767,9 +878,12 @@
       const take = Math.min(x.room, left);
       if (take > 0) { jobs.push({ ...x, n: take }); left -= take; }
     }
-    // everything is stocked: the rest still goes to the two inputs that earn the most
-    const top = list.slice(0, 2);
-    if (left > 0 && top.length) {
+    // everything is stocked: the rest still goes to the two inputs that earn the most, unless the barn is already
+    // full of them (the player's "stop making" number, or 6 days of use): then the soil is for something else
+    const capOf = (x) => Math.max(stockMax(), Math.ceil((use.get(x.prod) || 0) * STOCK_HOURS * 2));
+    const top = list.filter((x) => x.qty + (growing.get(x.prod) || 0) * x.n < capOf(x)).slice(0, 2);
+    // (rescue / build plans: no stock past the plan's hours, the coins are for what the farms eat next)
+    if (left > 0 && top.length && tier().flat) {
       const each = Math.ceil(left / top.length);
       for (const x of top) {
         const take = Math.min(each, left);
@@ -823,7 +937,7 @@
       for (const raw of r.raws) resolve(raw, short, consumer, depth + 1);
     };
     for (const a of usefulAnimals(s)) resolve(safe(() => a.configData.raw_material), maxR(a) * BUFFER_FILLS, nameOf(a), 0);
-    for (const m of s.machines) for (const sl of slotsOf(m, true)) resolve(sl.food, maxR(m) * BUFFER_FILLS, nameOf(m), 0);
+    for (const m of usefulMachines(s)) for (const sl of slotsOf(m, true)) resolve(sl.food, maxR(m) * BUFFER_FILLS, nameOf(m), 0);
     // the barn is shared: grow here what the machines / animals of the other farms are short of too
     for (const [id, kn] of Object.entries(sceneKnow)) {
       if (Number(id) === currentScene()) continue;
@@ -836,7 +950,7 @@
     let left = soilCount;
     // bee hives need their crop in the field: about 3 growing plots per hive
     const bees = new Map();
-    for (const a of s.animals) if (seedFood(a)) { const id = Number([].concat(a.configData.raw_material)[0]); bees.set(id, (bees.get(id) || 0) + 1); }
+    for (const a of s.animals) if (seedFood(a) && !overfull(a, false)) { const id = Number([].concat(a.configData.raw_material)[0]); bees.set(id, (bees.get(id) || 0) + 1); }
     for (const [seedId, hives] of bees) {
       const seed = plantable(itemCfg(seedId));
       if (!seed || isWaterSeed(seed) !== !!water) continue;
@@ -882,30 +996,6 @@
   const coins = () => Number(safe(() => lm().AppData.coins)) || 0;
   const itemCfg = (id) => safe(() => g.Config.Store_GetItemData(Number(id)));
 
-  // how much of each item this farm's machines/animals consume (whole chain, not only crops)
-  function demandMap(s) {
-    const recipe = new Map();
-    for (const m of s.machines) {
-      const rm = safe(() => m.configData.raw_material), pr = safe(() => m.configData.product);
-      if (!Array.isArray(pr)) continue;
-      const ports = Array.isArray(rm) && Array.isArray(rm[0]) ? rm : [rm];
-      pr.forEach((p, i) => {
-        const raws = ports.map((list) => (Array.isArray(list) ? Number(list[i]) : Number(list))).filter(Boolean);
-        if (raws.length && !recipe.has(Number(p))) recipe.set(Number(p), raws);
-      });
-    }
-    const out = new Map();
-    const addUp = (id, n, depth) => {
-      id = Number(id);
-      if (!id || depth > 4) return;
-      out.set(id, (out.get(id) || 0) + n);
-      for (const raw of recipe.get(id) || []) addUp(raw, n, depth + 1);
-    };
-    for (const a of usefulAnimals(s)) addUp(safe(() => a.configData.raw_material), maxR(a) * BUFFER_FILLS, 0);
-    for (const m of s.machines) for (const sl of slotsOf(m, true)) addUp(sl.food, maxR(m) * BUFFER_FILLS, 0);
-    return out;
-  }
-
   // how many of each input the farm eats per hour (one raw material per product, chain included)
   function consumptionPerHour(s) {
     const recipe = new Map();
@@ -927,7 +1017,7 @@
     };
     const rate = (o) => 1 / Math.max(1 / 60, (objSecs(o) || 3600) / 3600);
     for (const a of usefulAnimals(s)) addUp(safe(() => a.configData.raw_material), rate(a), 0);
-    for (const m of s.machines) for (const sl of slotsOf(m, true)) addUp(sl.food, rate(m), 0);
+    for (const m of usefulMachines(s)) for (const sl of slotsOf(m, true)) addUp(sl.food, rate(m), 0);
     return out;
   }
   const cropIds = (s) => new Set(buyableSeeds(s).map((c) => Number(c.product)).filter(Boolean));
@@ -958,7 +1048,7 @@
   // (AppData.allSceneMap), so even farms the bot hasn't visited yet in this session are protected
   let mapInputs = null, mapInputsAt = 0;
   function allMapInputs() {
-    if (mapInputs && Date.now() - mapInputsAt < 10 * 60000) return mapInputs;
+    if (mapInputs && fresh(mapInputsAt, mapInputs.size > 0)) return mapInputs;
     const set = new Set();
     for (const list of Object.values(safe(() => lm().AppData.allSceneMap) || {})) {
       for (const mo of list || []) {
@@ -991,9 +1081,8 @@
     for (const o of safe(() => tm.data) || []) if (o && o.hasData) for (const x of o.exchange || []) put(x.itemId, Number(x.num) || 0);
     return need;
   }
-  // end products kept in the barn after selling (the model may tune it; plus whatever open orders ask for)
-  const END_RESERVE_DEFAULT = 50;
-  const endReserve = () => { const v = Number(cfg.playbook && cfg.playbook.endReserve); return v > 0 ? Math.min(1000, Math.max(20, v)) : END_RESERVE_DEFAULT; };
+  // end products kept in the barn after selling (plus whatever open orders ask for)
+  const endReserve = () => 50;
 
   // items this farm produces (the only things the bot is allowed to sell)
   function producedIds(s) {
@@ -1023,20 +1112,34 @@
     const produced = producedIds(s), consumed = consumedAll(s), crops = cropIds(s), orders = orderNeed();
     const keepMin = Number(sc.keepMin ?? 30), maxEach = Number(sc.maxEach || 500);
     const agent = !!cfg.agent;
-    const endProducts = [], cropsSpare = [];
+    const endProducts = [], cropsSpare = [], overstock = [];
+    // rescue / build plans: the flat stock numbers don't apply (see "the plan")
+    const lean = agent && !tier().flat;
+    // inputs of producers that are paused (the barn is full of what they make), here and on the other farms
+    const held = safe(() => pausedFoods(s)) || new Set();
+    for (const [sid, kn] of Object.entries(sceneKnow)) if (Number(sid) !== currentScene()) for (const x of kn.heldIds || []) held.add(Number(x));
     for (const [k, v] of Object.entries(storage)) {
       const id = Number(k), qty = Number(v) || 0;
       if (!produced.has(id) || safe(() => lm().wareItemIsLocked(id))) continue;
-      if (consumed.has(id)) continue; // an input of a machine / animal: never sold
       const c = itemCfg(id);
       const price = Number(c && c.sell_for) || 0;
       if (!price || (c && c.sell_for_ancient_coins)) continue;
-      // what stays in the barn: crops keep the stock target; end products only a small reserve + open orders
+      if (consumed.has(id) || held.has(id)) {
+        // an input of a machine / animal: never sold. One exception, the rescue plan: what the barn holds over
+        // 3 days of use is coins that were sunk in stock, and it may pay for the seeds the farms need now.
+        if (agent && planOn() && planNow === "rescue" && consumed.has(id) && !held.has(id))
+          overstock.push({ id, name: c.name, qty, price, over: true, reserve: Math.max(30, Math.ceil(consumed.get(id) * STOCK_HOURS)) + (orders.get(id) || 0) });
+        continue;
+      }
+      // what stays in the barn: crops keep the stock target (the agent keeps what its campaign built: the
+      // campaign target); end products only a small reserve + open orders
       // (a possible input of some machine keeps the stock target too: product choices may switch to it)
-      const reserve = crops.has(id) || maybeInput(id) ? Math.max(keepMin, stockTarget()) + (orders.get(id) || 0)
+      const reserve = crops.has(id) || maybeInput(id) ? (lean ? 30 : Math.max(keepMin, agent && crops.has(id) ? campaignTarget() : stockTarget())) + (orders.get(id) || 0)
         : agent ? endReserve() + (orders.get(id) || 0) : keepMin;
       const x = { id, name: c.name, qty, price, reserve };
-      if (crops.has(id)) cropsSpare.push(x); else endProducts.push(x);
+      // A crop nothing on any farm can eat is grown to be sold: what it has over the stock target is income, like
+      // an end product. (Not during a crops campaign: no crop leaves the barn then.)
+      if (crops.has(id) && (!agent || maybeInput(id) || focus() === "crops")) cropsSpare.push(x); else endProducts.push(x);
     }
     const plan = new Map();
     const take = (x, n, reason) => {
@@ -1049,19 +1152,20 @@
     //    agent: everything above the stock target; manual: only above the surplus limit
     for (const x of endProducts) {
       const limit = agent ? x.reserve : maxEach;
-      if (sc.surplus !== false && x.qty > limit) take(x, x.qty - limit, agent ? "منتج نهائي (محدش بيستهلكه)" : `زاد عن ${maxEach}`);
+      if (sc.surplus !== false && x.qty > limit) take(x, x.qty - limit, agent ? (crops.has(x.id) ? "محصول زيادة عن حد الحملة ومحدش بيستهلكه" : "منتج نهائي (محدش بيستهلكه)") : `زاد عن ${maxEach}`);
     }
     // 2) still short of coins (planting / reserve): more end products first, crops only as a last resort
     const sold = () => [...plan.values()].reduce((a, x) => a + x.n * x.price, 0);
     let left = wantCoins - coins() - sold();
-    const pools = agent ? [endProducts, cropsSpare] : [[...endProducts, ...cropsSpare]];
+    // (during a crops campaign the crops are what is being built up: none of them is sold, not even for seeds)
+    const pools = agent ? (focus() === "crops" ? [endProducts] : [endProducts, cropsSpare, overstock]) : [[...endProducts, ...cropsSpare]];
     for (const pool of pools) {
       for (const x of pool.slice().sort((a, b) => b.price - a.price)) {
         if (left <= 0) break;
         const already = plan.get(x.id)?.n || 0;
         const n = Math.min(x.qty - x.reserve - already, Math.ceil(left / x.price));
         if (n <= 0) continue;
-        take(x, n, crops.has(x.id) ? "اضطراري: فلوس الزراعة" : "عشان فلوس الزراعة");
+        take(x, n, x.over ? "خطة الإنقاذ: زيادة عن أكل 3 أيام" : crops.has(x.id) ? "اضطراري: فلوس الزراعة" : "عشان فلوس الزراعة");
         left -= n * x.price;
       }
     }
@@ -1072,9 +1176,29 @@
   // in the barn until the sellable surplus is worth the barn trigger, then sell it all at once.
   // Coins needed right now (seeds, reserve) are always raised.
   let lastHoldMsg = 0;
+  // A farm the bot has not seen yet may eat what looks like an end product from here (found on the live game,
+  // 30 Nov: right after the saved knowledge was lost the barn showed 4.3M "for sale", against 31K with every
+  // farm known). The bot goes to an unseen farm first, within minutes; until then the agent sells nothing.
+  // Not when it can't go there (farm switching off), and for 30 minutes at most if a farm never opens.
+  const engineAt = Date.now();
+  let lastUnseenMsg = 0;
+  const unseenFarms = () => (cfg.agent && cfg.scenes && cfg.scenes.on && Date.now() - engineAt < 30 * 60000
+    ? ownedScenes().filter((id) => id !== currentScene() && !sceneKnow[id]) : []);
   async function sellIfNeeded(s, done, wantCoins = 0) {
     if (!cfg.sell || !cfg.sell.on) return;
-    const reserve = Math.max(Number(cfg.sell.reserve) || 0, Number(plan()?.sellReserve) || 0);
+    const unseen = unseenFarms();
+    if (unseen.length) {
+      if (Date.now() - lastUnseenMsg > 30 * 60000) {
+        lastUnseenMsg = Date.now();
+        decide(`🏦 مش ببيع دلوقتي: لسه ماشفتش ${unseen.map(sceneName).join(" و")} — ممكن يكون فيها حاجة بتاكل اللي في الحظيرة`);
+      }
+      return;
+    }
+    const reserve = Number(cfg.sell.reserve) || 0;
+    const urgent = wantCoins; // what the seeds about to be planted cost
+    // rescue plan: the way out is 3 daily seed bills in the wallet. Until then the spare crops and what the barn
+    // holds over 3 days of use are turned back into coins (see sellPlan), not only what the next seeds cost.
+    if (cfg.agent && planOn() && planNow === "rescue") wantCoins = Math.max(wantCoins, planBill * 3);
     let plan_ = sellPlan(s, Math.max(wantCoins, reserve));
     if (!plan_.length) return;
     const floor = Number(cfg.sell.cashFloor) || 0, trigger = Number(cfg.sell.barnTrigger) || 0;
@@ -1093,7 +1217,11 @@
     }
     // nothing to pay for right now: sell an item only once its surplus is worth something, not 1 meat for
     // 20 coins every minute (each sale is a tap the farm work waits for)
-    if (coins() >= Math.max(wantCoins, reserve)) plan_ = plan_.filter((x) => x.n * x.price >= 1500);
+    // (rescue / build plans sell smaller lots: every coin goes back to work. In the rescue the wallet is measured
+    // against the seeds about to be planted, not against the 3 bills it is saving up to: seen live 6 Dec with
+    // 280,000 coins in hand, 1 honey for 5 coins and 1 chocolate milk for 30 were sold every round. A wallet that
+    // can't pay for the next seeds still sells everything it may.)
+    if (coins() >= Math.max(urgent, reserve)) plan_ = plan_.filter((x) => x.n * x.price >= tier().lot);
     if (!plan_.length) return;
     const barn = findInstance("BarnController");
     if (!barn || typeof barn.onSell !== "function") return warn("مش لاقي الحظيرة عشان أبيع");
@@ -1119,12 +1247,13 @@
       const soils = s.soils.filter((o) => isWaterSoil(o) === water);
       if (!soils.length) continue;
       const p = smartPlan(s, soils.length, water);
-      const best = (cfg.seedMode || "agent") === "agent" ? safe(() => rankSeeds(s, water)[0]?.seed) : null;
+      const best = (cfg.seedMode || "agent") === "agent" && focus() !== "crops" ? safe(() => rankSeeds(s, water)[0]?.seed) : null;
       const chosen = plantable(seedConfig(cfg.seedId, s.plants));
       const fallback = best || (chosen && isWaterSeed(chosen) === water ? chosen : null) ||
         safe(() => seedsFor(s, water).slice().sort((a, b) => (Number(a.price) || 0) - (Number(b.price) || 0))[0]);
       cost += p.plan.reduce((a, x) => a + x.n * (Number(x.seed.price) || 0), 0);
-      if (fallback) cost += p.left * (Number(fallback.price) || 0);
+      // (rescue plan: nothing is sold for the plots left over, they are planted from the coins that remain)
+      if (fallback && !(planOn() && planNow === "rescue")) cost += p.left * (Number(fallback.price) || 0);
     }
     return cost;
   }
@@ -1205,12 +1334,16 @@
   function rankSeeds(s, water = false) {
     const now = Date.now();
     const floor = revisitHours();
+    // rescue plan: the coins are what is short, not the soil, so the best crop is the one that gives the most
+    // back per coin put in per hour (bran 54 -> 68 in 5 h beats broccoli 620 -> 650 in 4 h)
+    const perCoin = planOn() && planNow === "rescue";
     return seedEconomics(s, water).map((x) => {
       const harvestAt = nextWorkTime(now + x.hours * 3600000) + (Number(cfg.interval) || 5) * 1000;
       // a crop can't be harvested before the bot is back on this farm
       const realHours = Math.max((harvestAt - now) / 3600000, floor);
-      return { ...x, realHours, rate: x.profit / realHours };
-    }).sort((a, b) => b.rate - a.rate);
+      const rate = x.profit / realHours;
+      return { ...x, realHours, rate, score: perCoin ? rate / Math.max(1, Number(x.seed.price) || 0) : rate };
+    }).sort((a, b) => b.score - a.score);
   }
 
   // memory: decisions + coin history (survives scene changes, not page reloads)
@@ -1218,6 +1351,7 @@
   function recordCoins() {
     const c = coins(), t = Date.now();
     if (!c) return;
+    if (coinHistory.length > 1 && t - coinHistory[coinHistory.length - 2].t < 60000) coinHistory.pop(); // one point a minute
     coinHistory.push({ t, c });
     while (coinHistory.length && t - coinHistory[0].t > 3 * 3600000) coinHistory.shift();
   }
@@ -1230,6 +1364,8 @@
   function decide(text) {
     const time = new Date().toLocaleTimeString("ar-EG", { hour: "numeric", minute: "2-digit" });
     status.decisions = [{ time, text }, ...(status.decisions || [])].slice(0, 12);
+    // the full log is kept by the bridge (popup: السجل)
+    send("log", { entry: { t: Date.now(), scene: safe(() => sceneName(currentScene())) || "", text } });
   }
 
   // which product of each multi-product machine pays best per hour (needs its raw in the barn)
@@ -1256,6 +1392,11 @@
     const ranked = safe(() => rankSeeds(s)) || [];
     return {
       mode: cfg.seedMode || "agent",
+      focus: focus(),
+      plan: status.plan || null,
+      green: safe(() => greenReport(Number(FS().SCENE_WATER) === currentScene() ? s : null)) || null,
+      campaign: focus() === "crops" ? safe(() => campaignReport(s)) || null : null,
+      ledger: (safe(() => ledger(s)) || []).slice(0, 60),
       coinsPerHour: coinsPerHour(),
       goal: safe(() => goalReport(s)) || null,
       stock: safe(() => stockPlan(s, s.soils.length || 1).low) || [],
@@ -1356,21 +1497,157 @@
     };
   }
 
-  // ---------- stock: keep ≥ target of every product this farm can grow ----------
-  // the player's stock target is the floor; the model may only raise it
-  const stockTarget = () => {
-    const user = Number(cfg.stock?.target) || 5000;
-    const pb = Number(cfg.playbook && cfg.playbook.stockTarget);
-    return pb > 0 ? Math.max(user, Math.min(20000, pb)) : user;
+  // ---------- the plan: stages from an empty wallet up to the goal ----------
+  // In this game a crop sells for about what its seed costs (+5%): the coins are made by the animals and machines
+  // that turn crops into products, and by trees. So the one thing a poor farm must not do is tie its coins up in
+  // crops nobody is waiting for. Seen live 6 Dec: 209 coins, 5,863 grass in the barn (49 days of use), 729 empty
+  // plots, and machines standing with no flour: the flat "5,000 of everything" target had eaten the wallet.
+  // The plan is picked from the coins against the daily seed bill (what the seeds of everything the farms eat cost
+  // for a day) and against the goal. Each stage sets: hours of use kept as stock, whether the flat stock numbers
+  // and the crops campaign apply, the coins kept back from non-urgent planting (in daily bills), the smallest lot sold.
+  const PLANS = {
+    rescue: { name: "🆘 الإنقاذ", hours: 24, flat: false, campaign: false, keep: 0, lot: 200 },
+    build: { name: "🌱 البناء", hours: 48, flat: false, campaign: false, keep: 1, lot: 500 },
+    produce: { name: "⚙️ الإنتاج", hours: 72, flat: true, campaign: true, keep: 3, lot: 1500 },
+    grow: { name: "📈 التوسع", hours: 72, flat: true, campaign: true, keep: 3, lot: 1500 },
+    bank: { name: "🏦 التجميع", hours: 72, flat: true, campaign: true, keep: 3, lot: 1500 }
   };
-  const stockShare = () => Math.min(0.8, Math.max(0, Number(cfg.stock?.share) ?? 0.3));
+  let planNow = "produce", planBill = 0;
+  const planOn = () => !!cfg.agent && !(cfg.plan && cfg.plan.on === false);
+  const tier = () => PLANS[planOn() ? planNow : "produce"];
+  const stockHours = () => tier().hours;
+  const cashKeep = () => (planOn() ? Math.round(planBill * tier().keep) : 0);
+  let seedOfMap = null, seedOfAt = 0;
+  function seedOfProduct() { // product id -> the cheapest seed that grows it (on any farm)
+    if (seedOfMap && fresh(seedOfAt, seedOfMap.size > 0)) return seedOfMap;
+    const m = new Map();
+    for (const c of allSeeds([]).filter(plantable)) {
+      const prod = Number(c.product), cur = m.get(prod);
+      if (prod && (!cur || (Number(c.price) || 0) < (Number(cur.price) || 0))) m.set(prod, c);
+    }
+    seedOfMap = m; seedOfAt = Date.now();
+    return m;
+  }
+  // coins a day for the seeds of everything the farms eat (never under 2,000); null while the seeds aren't known
+  function seedBill(s) {
+    const seeds = seedOfProduct();
+    if (!seeds.size) return null;
+    let bill = 0;
+    for (const [id, perHour] of consumedAll(s)) { const c = seeds.get(Number(id)); if (c) bill += perHour * 24 * (Number(c.price) || 0); }
+    return Math.max(2000, Math.round(bill));
+  }
+  // Leaving a stage needs more than entering it (3 bills to leave the rescue, 10 to leave the build, 20% under
+  // the goal shares to fall back), so the plan doesn't flip on every sale.
+  function updatePlan(s) {
+    if (!planOn()) { status.plan = null; return; }
+    const known = seedBill(s);
+    if (known == null) return; // the game's data isn't in yet: the plan stays what it was
+    const c = coins(), goal = goalCoins(), bill = (planBill = known), was = planNow;
+    const pc = cfg.plan || {};
+    const growAt = goal * (Number(pc.growPct) || 10) / 100, bankAt = goal * (Number(pc.bankPct) || 50) / 100;
+    let p;
+    if (c < bill * (was === "rescue" ? 3 : 1)) p = "rescue";
+    else if (c >= bankAt * (was === "bank" ? 0.8 : 1)) p = "bank";
+    else if (c >= growAt * (was === "grow" || was === "bank" ? 0.8 : 1)) p = "grow";
+    else if (c < bill * (was === "rescue" || was === "build" ? 10 : 6)) p = "build";
+    else p = "produce";
+    planNow = p;
+    const next = { rescue: ["🌱 البناء", bill * 3], build: ["⚙️ الإنتاج", bill * 10], produce: ["📈 التوسع", growAt], grow: ["🏦 التجميع", bankAt], bank: ["🎯 الهدف", goal] }[p];
+    const what = {
+      rescue: "كل الفلوس لحاجة المكن والحيوانات بالترتيب، ببيع المنتجات أول بأول، مخزون يوم واحد بس، ولو الفلوس ماكفتش ببيع اللي زايد عن أكل 3 أيام",
+      build: "مخزون يومين من كل خامة بتتاكل، من غير حملة زراعة ولا حد الـ 5000، وبسيب تمن بذور يوم في الجيب",
+      produce: "أرقامك في المخزون والبيع شغالة، وحملة الزراعة مسموحة، وبسيب تمن بذور 3 أيام في الجيب",
+      grow: "وصلت أول محطة من الهدف: المخزون كامل، والبيع بالجملة حسب حدودك، وبص على «أسرع استثمار» واشتري اللي يرجّع فلوسه",
+      bank: "المزرعة شغالة بكامل طاقتها: بجمّع للهدف وببيع بالجملة"
+    }[p];
+    status.plan = { id: p, name: PLANS[p].name, coins: c, bill, keep: cashKeep(), hours: PLANS[p].hours, next: { name: next[0], at: Math.round(next[1]) }, what };
+    if (p !== was) lastMemSent = 0; // remembered right away
+    if (p !== was) decide(`📋 الخطة بقت ${PLANS[p].name} (معاك ${fmt(c)} 🪙، وتمن بذور اليوم ${fmt(bill)}) — ${what}. الخطة الجاية ${next[0]} عند ${fmt(next[1])} 🪙`);
+  }
+
+  // ---------- the water farm: greenery ----------
+  // Read from the live game, 6 Dec. Water crops land in the drying house, where each one is either dried (goes to
+  // the barn) or traded (its coins back + its "greenery" + water XP); both cost 1 fire, and fire comes back at one
+  // point every RECOVERY seconds up to maxPower. Greenery is what the water farm's expansions ask for (story tasks
+  // with "cost_greenery": 20x20 = 90,000 greenery + 600,000 coins) and what some water habitats cost. So the crops
+  // the water animals eat are dried up to the plan's hours of use, and the rest of the water soil grows the crop
+  // that brings the most greenery a day and is traded. The bot never spends greenery: expanding is the player's.
+  const greenery = () => Number(safe(() => lm().AppData.greenery)) || 0;
+  let greenList = null, greenListAt = 0;
+  function greenGoals() {
+    if (greenList && fresh(greenListAt, greenList.length > 0, 5)) return greenList;
+    const out = [];
+    for (const id of Object.keys(safe(() => lm().AppData.story_data) || {})) {
+      const t = safe(() => g.Config.Story_GetData(Number(id))) || safe(() => g.Config.Story[id]);
+      const subs = Object.values(safe(() => t.tasks.task) || {}).map((x) => x && x.attributes).filter(Boolean);
+      const gr = subs.find((a) => a.action === "cost_greenery" && a.filter === "greenery");
+      if (!gr) continue;
+      const co = subs.find((a) => a.action === "cost_greenery" && a.filter === "coins"), wl = subs.find((a) => a.filter === "water_level");
+      out.push({ id: Number(id), title: String(safe(() => t.attributes.title) || "توسيع المزرعة المائية").trim(), each: Number(gr.total) || 0, coins: Number(co && co.total) || 0, level: Number(wl && wl.total) || 0 });
+    }
+    // one after the other: the second expansion needs its greenery on top of the first one's
+    out.sort((a, b) => a.each - b.each);
+    let sum = 0;
+    for (const x of out) x.greenery = (sum += x.each);
+    greenList = out; greenListAt = Date.now();
+    return out;
+  }
+  // what the greenery is being saved for: the player's own number, or the next expansion not covered yet
+  function greenGoal() {
+    if (!cfg.agent || (cfg.water && cfg.water.green === false) || !ownedScenes().includes(Number(FS().SCENE_WATER))) return null;
+    const own = Number(cfg.water && cfg.water.greenGoal) || 0, have = greenery();
+    if (own > 0) return have < own ? { title: "الرقم اللي حددته", greenery: own, coins: 0, level: 0 } : null;
+    return greenGoals().find((x) => x.greenery > have) || null;
+  }
+  const greenWanted = () => !!safe(() => greenGoal());
+  // greenery a day of every water crop on this farm's water plots: harvests a day (a crop that ripens while the
+  // bot rests waits for the morning) x plots, limited by the fire a day
+  function greenRank(s) {
+    const dm = safe(() => g.DryMachineManager.instance);
+    const rec = Number(safe(() => dm.RECOVERY)) || 30, maxPower = Number(safe(() => dm.maxPower)) || 0;
+    const r = cfg.rest, workH = r && r.on ? ((minutesOf(r.to) - minutesOf(r.from) + 1440) % 1440) / 60 || 24 : 24;
+    const fireDay = workH * 3600 / rec + (workH < 24 ? maxPower : 0);
+    const waterPlant = (p) => isWaterSeed(safe(() => p.configData) || {});
+    const plots = s.soils.filter(isWaterSoil).length + s.plants.filter(waterPlant).length;
+    const floor = revisitHours();
+    return seedsFor(s, true).filter(plantable).map((c) => {
+      const prod = itemCfg(c.product) || {}, green = Number(prod.greenery) || 0, fire = Math.max(1, Number(prod.water_exp) || 1);
+      const hours = Math.max(1 / 60, (Number(c.collect_in) || 0) / 3600, floor);
+      const cycles = workH < 24 ? Math.floor(workH / hours) + 1 : 24 / hours;
+      const units = plots * cycles, traded = Math.min(units, fireDay / fire);
+      return { seed: c, green, hours, taps: Math.round(units), perDay: Math.round(traded * green), coinsDay: Math.round(traded * ((Number(prod.sell_for) || 0) - (Number(c.price) || 0))) };
+    }).filter((x) => x.green > 0 && x.perDay > 0).sort((a, b) => b.perDay - a.perDay);
+  }
+  // the crop to grow for greenery: among those within 15% of the best, the slowest one (far fewer taps a day for
+  // nearly the same greenery: Indian lotus every 8 h instead of wild rice every 2 h)
+  function greenPick(s) {
+    const list = greenRank(s);
+    if (!list.length) return null;
+    return list.filter((x) => x.perDay >= list[0].perDay * 0.85).sort((a, b) => b.hours - a.hours || b.perDay - a.perDay)[0];
+  }
+  function greenReport(s) {
+    const goal = greenGoal(), have = greenery(), pick = s ? safe(() => greenPick(s)) : null;
+    return { have, level: Number(safe(() => lm().AppData.water_level)) || 0, goal,
+      pick: pick && { name: pick.seed.name, perDay: pick.perDay, hours: Math.round(pick.hours * 10) / 10 },
+      days: goal && pick && pick.perDay > 0 ? Math.round((goal.greenery - have) / pick.perDay * 10) / 10 : null,
+      ready: greenGoals().filter((x) => x.greenery <= have).map((x) => ({ title: x.title, coins: x.coins, level: x.level })) };
+  }
+
+  // ---------- stock: keep ≥ target of every product this farm can grow ----------
+  const stockTarget = () => Number(cfg.stock?.target) || 5000;
+  // what a crops campaign brings every crop to (never under the everyday stock target)
+  const campaignTarget = () => Math.max(stockTarget(), Number(cfg.stock?.campaign) || 6000);
+  const stockShare = () => { const v = Number(cfg.stock?.share); return Math.min(0.8, Math.max(0, Number.isFinite(v) ? v : 0.3)); };
   const STOCK_HOURS = 72; // keep 3 days of every input: the farm must never stop for lack of one
   function stockPlan(s, soilCount, water = false) {
-    const base = stockTarget();
+    // the flat number applies from the "produce" plan on (before it: only the plan's hours of use), and not to
+    // water crops while greenery is being saved (they are traded, not piled up in the barn)
+    const base = tier().flat && !(water && greenWanted()) ? stockTarget() : 0;
     const consumed = consumedAll(s), orders = orderNeed();
-    const targetOf = (prod) => Math.max(base, Math.ceil((consumed.get(prod) || 0) * STOCK_HOURS)) + (orders.get(prod) || 0);
+    const targetOf = (prod) => Math.max(base, Math.ceil((consumed.get(prod) || 0) * stockHours())) + (orders.get(prod) || 0);
     // inputs the farm eats a lot get more of the free soil
-    const budget = Math.floor(soilCount * (consumed.size ? Math.max(stockShare(), 0.5) : stockShare()));
+    // (production focus: stock may take all of it)
+    const budget = Math.floor(soilCount * (focus() === "production" ? 1 : consumed.size ? Math.max(stockShare(), 0.5) : stockShare()));
     const harvestNum = new Map();
     for (const p of s.plants) {
       const id = Number(safe(() => p.configData.id));
@@ -1419,33 +1696,175 @@
   }
 
 
+  // ---------- the crops focus: a campaign that brings EVERY crop to its stock target, in order ----------
+  // The needs of the machines / animals still come first (smartPlan). Then every crop this farm can grow,
+  // whether something eats it or not: what the farms eat first (fewest hours of stock left), then what something
+  // could eat, then the rest by level. A crop nothing can use is stocked only when it sells for at least the
+  // price of its seed (otherwise every plot of it loses coins). Nothing is sold to pay for the campaign.
+  function campaignPlan(s, soilCount, water = false) {
+    const consumed = consumedAll(s), orders = orderNeed();
+    const harvestNum = new Map(), growing = new Map();
+    for (const p of s.plants) {
+      const id = Number(safe(() => p.configData.id)), prod = Number(safe(() => p.configData.product));
+      const each = Number(safe(() => p.getHarvestNum())) || 1;
+      if (id && !harvestNum.has(id)) harvestNum.set(id, each);
+      if (prod) growing.set(prod, (growing.get(prod) || 0) + each);
+    }
+    const byProduct = new Map();
+    for (const c of seedsFor(s, water).filter(plantable)) {
+      const prod = Number(c.product), cur = byProduct.get(prod);
+      if (!cur || (Number(c.collect_in) || 0) < (Number(cur.collect_in) || 0)) byProduct.set(prod, c);
+    }
+    const list = [];
+    for (const [prod, c] of byProduct) {
+      const have = storageQty(s.ctrl, prod), qty = have === Infinity ? 0 : have;
+      const each = harvestNum.get(Number(c.id)) || 1, coming = growing.get(prod) || 0;
+      const used = consumed.get(prod) || 0;
+      const useful = used > 0 || orders.has(prod) || maybeInput(prod);
+      if (!useful && sellValue(prod) * each < (Number(c.price) || 0)) continue;
+      const target = Math.max(campaignTarget(), Math.ceil(used * STOCK_HOURS)) + (orders.get(prod) || 0);
+      const missing = target - qty - coming;
+      if (missing <= 0) continue;
+      list.push({ seed: c, prod, qty, coming, target, missing, soils: Math.ceil(missing / each), used, useful,
+        cover: used > 0 ? (qty + coming) / used : Infinity, crit: used > 0 && qty + coming < Math.max(200, used * 24), level: Number(c.level) || 0 });
+    }
+    list.sort((a, b) => {
+      if ((a.used > 0) !== (b.used > 0)) return a.used > 0 ? -1 : 1;
+      if (a.used > 0 && a.cover !== b.cover) return a.cover - b.cover;
+      if (a.useful !== b.useful) return a.useful ? -1 : 1;
+      return (a.level - b.level) || (a.qty / a.target - b.qty / b.target);
+    });
+    const jobs = [];
+    let left = Math.max(0, soilCount);
+    for (const x of list) {
+      if (left <= 0) break;
+      const take = Math.min(x.soils, left);
+      jobs.push({ ...x, n: take });
+      left -= take;
+    }
+    return { jobs, left, list, remaining: list.length, plots: list.reduce((a, x) => a + x.soils, 0),
+      plotHours: list.reduce((a, x) => a + x.soils * Math.max(1 / 60, (Number(x.seed.collect_in) || 0) / 3600), 0) };
+  }
+  // what this farm still misses (only the kinds of soil it really has)
+  function campaignLeft(s, ids = false) {
+    const waterPlant = (p) => isWaterSeed(safe(() => p.configData) || {});
+    const hasWater = s.soils.some(isWaterSoil) || s.plants.some(waterPlant);
+    const hasLand = s.soils.some((o) => !isWaterSoil(o)) || s.plants.some((p) => !waterPlant(p));
+    // how long it takes with this farm's own plots (land and water plots work side by side; the other farms
+    // grow for the same barn, so the real time is shorter)
+    const plotsOf = (water) => s.soils.filter((o) => isWaterSoil(o) === water).length + s.plants.filter((p) => waterPlant(p) === water).length;
+    const land = hasLand ? campaignPlan(s, 0, false) : null, wet = hasWater && !greenWanted() ? campaignPlan(s, 0, true) : null;
+    const daysOf = (p, water) => (p ? p.plotHours / Math.max(1, plotsOf(water)) / 24 : 0);
+    const parts = [land, wet].filter(Boolean);
+    const list = parts.flatMap((p) => p.list);
+    if (ids) return new Set(list.map((x) => x.prod));
+    return { crops: list.length, plots: parts.reduce((a, p) => a + p.plots, 0), days: Math.round(Math.max(daysOf(land, false), daysOf(wet, true)) * 10) / 10,
+      next: list.slice(0, 6).map((x) => ({ name: x.seed.name, qty: x.qty + x.coming, target: x.target })) };
+  }
+  const campaignReport = (s) => ({
+    here: campaignLeft(s),
+    farms: ownedScenes().map((id) => ({ name: sceneName(id), crops: id === currentScene() ? null : sceneBoard[id] && sceneBoard[id].campaign ? sceneBoard[id].campaign.crops : null,
+      seen: id === currentScene() || !!(sceneBoard[id] && sceneBoard[id].visitedAt >= campaignSince) }))
+  });
+
+  // ---------- the agent changes its own focus (the player can turn this off) ----------
+  //  - from balanced / production to crops: when a crop the farms eat falls under a share of its target
+  //  - from crops back to where it came from: when every farm was visited during the campaign and none misses a crop
+  // The bridge writes the new focus to the settings (so the popup shows it); asked at most every 5 minutes.
+  let cropProdSet = null, cropProdAt = 0;
+  function allCropProducts() {
+    if (cropProdSet && fresh(cropProdAt, cropProdSet.size > 0)) return cropProdSet;
+    cropProdSet = new Set(allSeeds([]).filter(plantable).map((c) => Number(c.product)).filter(Boolean));
+    cropProdAt = Date.now();
+    return cropProdSet;
+  }
+  const lowShare = () => Math.min(90, Math.max(1, Number(cfg.focusLowPct) || 20)) / 100;
+  function lowInputs(s) {
+    const share = lowShare(), crops = allCropProducts(), out = [];
+    for (const [id, perHour] of consumedAll(s)) {
+      if (!(perHour > 0) || !crops.has(id)) continue;
+      const qty = Number(safe(() => lm().getStorageQtyById(id))) || 0;
+      const target = Math.max(stockTarget(), Math.ceil(perHour * STOCK_HOURS));
+      if (qty < target * share) out.push({ id, name: itemCfg(id)?.name || String(id), qty, target });
+    }
+    return out.sort((a, b) => a.qty / a.target - b.qty / b.target);
+  }
+  let campaignSince = 0, focusAskedAt = 0;
+  function autoFocus(s) {
+    if (!s || !cfg.agent || cfg.focusAuto === false || Date.now() - focusAskedAt < 5 * 60000) return;
+    if (!tier().campaign) return; // rescue / build plans: no campaign is started (or ended) until the farm can pay for one
+    if (focus() === "crops") {
+      const boards = ownedScenes().map((id) => sceneBoard[id]);
+      if (!boards.every((b) => b && b.visitedAt >= campaignSince && b.campaign && b.campaign.crops === 0)) return;
+      focusAskedAt = Date.now();
+      decide("✅ حملة الزراعة خلصت: كل المحاصيل في كل المزارع وصلت حد الحملة — برجع للوضع اللي قبلها");
+      send("focusSwitch", { to: "home" });
+    } else {
+      let low = lowInputs(s);
+      if (!low.length) return;
+      // only for a crop the campaign would plant on this farm: under its target with what is growing counted,
+      // and plantable here. That is the test that ends a campaign too, so the focus can't go back and forth
+      // (a pile that is low in the barn while thousands of it are growing is not a reason to start).
+      const missing = safe(() => campaignLeft(s, true)) || new Set();
+      low = low.filter((x) => missing.has(x.id));
+      if (!low.length) return;
+      focusAskedAt = Date.now();
+      decide(`🌾 ببدأ حملة زراعة: ${low.slice(0, 4).map((x) => `${x.name} (${fmt(x.qty)}/${fmt(x.target)})`).join("، ")}${low.length > 4 ? ` و${low.length - 4} غيرهم` : ""} تحت ${Math.round(lowShare() * 100)}% من الحد`);
+      send("focusSwitch", { to: "crops" });
+    }
+  }
+
+  // ---------- the numbers: every item with what the farms hold, eat and make ----------
+  // The same figures the decisions above go by (use and production per hour at full use, all farms), kept
+  // together so the player can read them: popup -> المخ -> أرقام المزرعة.
+  const sceneMake = {}; // sceneId -> Map(itemId -> made per hour)
+  function productionPerHour(s) {
+    const out = new Map();
+    const put = (id, v) => { id = Number(id); if (id && v > 0) out.set(id, (out.get(id) || 0) + v); };
+    const rate = (o) => 1 / Math.max(1 / 60, (objSecs(o) || 3600) / 3600);
+    for (const a of s.animals) if (!wasteful(a) && !overfull(a, false)) put(madeBy(a, false), rate(a));
+    for (const m of usefulMachines(s)) put(madeBy(m, true), rate(m));
+    for (const t of s.trees) put([].concat(safe(() => t.configData.product) || [])[0], (Number(safe(() => t.getHarvestNum())) || 1) * rate(t));
+    for (const p of s.plants) {
+      const c = safe(() => p.configData);
+      if (c) put(c.product, (Number(safe(() => p.getHarvestNum())) || 1) / Math.max(1 / 60, secsOf(c) / 3600));
+    }
+    return out;
+  }
+  function madeAll(s) {
+    sceneMake[currentScene()] = productionPerHour(s);
+    const all = new Map();
+    for (const m of Object.values(sceneMake)) for (const [id, v] of m) all.set(id, (all.get(id) || 0) + v);
+    for (const [sid, kn] of Object.entries(sceneKnow)) {
+      if (sceneMake[sid]) continue;
+      for (const [id, v] of kn.makeIds || []) all.set(Number(id), (all.get(Number(id)) || 0) + Number(v));
+    }
+    return all;
+  }
+  function ledger(s) {
+    const use = consumedAll(s), make = madeAll(s);
+    const storage = safe(() => lm().AppData.storage) || {};
+    const ids = new Set([...use.keys(), ...make.keys()]);
+    for (const [k, v] of Object.entries(storage)) if (Number(v) > 0 && maybeInput(k)) ids.add(Number(k));
+    const r1 = (v) => Math.round(v * 10) / 10;
+    const rows = [];
+    for (const id of ids) {
+      const c = itemCfg(id);
+      if (!c || !c.name) continue;
+      const have = Number(storage[id]) || 0, u = use.get(id) || 0, m = make.get(id) || 0;
+      const full = fullState.get(id);
+      rows.push({ name: c.name, have, use: r1(u), make: r1(m), hours: u > 0 ? Math.round(have / u) : null, full: !!(full && full.on), sell: sellValue(id) });
+    }
+    // what runs out first on top; what nothing eats after it, the biggest piles first
+    rows.sort((a, b) => (a.hours == null) - (b.hours == null) || (a.hours ?? 0) - (b.hours ?? 0) || b.have * b.sell - a.have * a.sell);
+    return rows;
+  }
+
   // ---------- orders, fertilizer: the levers the caps report confirmed ----------
   const feat = (k, def = true) => {
-    if (cfg.features && cfg.features[k] === false) return false; // the player turned it off
-    const pb = cfg.playbook;
-    if (k === "fertilize" && pb && typeof pb.fertilize === "boolean") return pb.fertilize;
-    if (pb && pb.features && typeof pb.features[k] === "boolean") return pb.features[k];
     return cfg.features && k in cfg.features ? !!cfg.features[k] : def;
   };
-  // the AI's playbook (written once after it studied every farm), applied to the farm we're on
-  const sameScene = (a, b) => {
-    a = String(a || ""); b = String(b || "");
-    return !!a && !!b && (a === b || a.includes(b.replace("المزرعة ", "")) || b.includes(a.replace("المزرعة ", "")));
-  };
-  const plan = () => {
-    if (cfg.plan && typeof cfg.plan === "object") return cfg.plan;
-    const pb = cfg.playbook;
-    if (!pb || typeof pb !== "object") return null;
-    const here = (pb.scenes || []).find((x) => sameScene(x.scene, sceneName(currentScene())));
-    return { seedPlan: (here && here.seedPlan) || [], orderMinRatio: pb.orderMinRatio, sellReserve: pb.sellReserve, preferScene: null };
-  };
-  const orderRatio = () => Number(plan()?.orderMinRatio) || Number(cfg.orderMinRatio) || 1;
-  const findSeedByName = (s, name) => {
-    const n = String(name || "").trim();
-    if (!n) return null;
-    const list = buyableSeeds(s);
-    return list.find((c) => c.name === n) || list.find((c) => c.name.includes(n) || n.includes(c.name)) || null;
-  };
+  const orderRatio = () => Number(cfg.orderMinRatio) || 1;
   const serverNow = () => Number(safe(() => g.ServerTime.timestamp)) || Math.floor(Date.now() / 1000);
   const sellValue = (id) => Number(itemCfg(id)?.sell_for) || 0;
 
@@ -1527,7 +1946,10 @@
   //  ask neighbors once a day for one item, alternating: SendWishVO.doSend = wishInfo.addUsers(uids) +
   //    GF.inBoxModel.callServerSendwish([{giftId, ids}]), 50 neighbors a batch (FriendsModel.MAX_REQUEST_NUM)
   const ASK_ITEMS = [200655, 9004]; // سياج أبيض، فطيرة فراولة
+  const NEED_FOR = ["ناقص لمكنة/حيوان", "ناقص للمخزن", "ناقص لمبنى"];
   let lastInboxAt = 0, lastAskDay = -1, lastDailyAt = 0;
+  // the day every neighbor was asked is remembered with the farm memory (a reload must not start a second round)
+  const askedOn = (day) => { lastAskDay = day; lastMemSent = 0; };
   // daily login gift: the popup the game opens after a refresh
   function dailyGift(done) {
     const dc = findInstance("DailyRewardController"), dv = dc && dc.dailyRewardView;
@@ -1563,34 +1985,205 @@
         try {
           await ib.callServerAllAccept();
           add(done, "social", gifts + wishes + assists + invites);
-          decide(`📬 البريد: قبلت ${gifts} هدية وبعت ${wishes} طلب للجيران` + (assists ? ` وقبلت ${assists} مساعدة` : "") + (invites ? ` و${invites} دعوة جار` : ""));
+          decide(`📬 البريد: قبلت ${gifts} هدية` + (wishes ? ` وبعت للجيران ${wishes} حاجة كانوا طالبينها` : "") + (assists ? ` وقبلت ${assists} مساعدة` : "") + (invites ? ` و${invites} دعوة جار` : ""));
         } catch (e) { warn("البريد: " + String(e && e.message).slice(0, 60)); }
       }
     }
-    // 3) ask the neighbors for today's item (once a day; the game's history says who was asked today)
+    // 3) ask the neighbors (once a day each: the game's history says who was asked today). What is asked for
+    //    comes from askPlan: what machines and habitats wait for, then the warehouses and the other buildings, then
+    //    the free gifts under their minimum, then the player's items.
     const day = Math.floor(serverNow() / 86400);
     const wi = safe(() => g.GF.friendsController.wishInfo), fm = safe(() => g.GF.friendsController.model);
-    if (day !== lastAskDay && wi && fm && typeof ib.callServerSendwish === "function" && lastInboxAt) {
-      const askedToday = new Set((safe(() => wi.getUserIdList()) || []).map(String));
-      const items = (Array.isArray(cfg.askItems) && cfg.askItems.length ? cfg.askItems : ASK_ITEMS).map(Number).filter(Boolean);
-      const item = itemCfg(items[day % items.length]);
-      if (item) {
-        const me = String(safe(() => lm().AppData.uid) || "");
-        // every neighbor, active or not; whoever a stopped round missed gets it on the next one
-        const pool = [...(safe(() => fm.allNeighbors) || []), ...(safe(() => fm.activeNeighbors) || [])];
-        const uids = [...new Set(pool.map((u) => String(safe(() => u.uid) || "")))].filter((u) => u && u !== me && !askedToday.has(u));
-        if (!uids.length) lastAskDay = day;
-        let sent = 0;
-        for (let i = 0; i < uids.length && !stopped(); i += 50) {
-          const batch = uids.slice(i, i + 50);
-          if (!tryDo(() => { wi.addUsers(batch); ib.callServerSendwish([{ giftId: Number(item.id), ids: batch }]); })) break;
-          sent += batch.length;
-          if (sent === uids.length) lastAskDay = day;
+    if (feat("askNeighbors") && day !== lastAskDay && wi && fm && typeof ib.callServerSendwish === "function" && lastInboxAt) {
+      // Who was asked today, from the game's own record. Its list (getUserIdList) can't be trusted alone: every
+      // inbox refresh empties it (callServerBoxlists(0) answers without the history and the game loads that
+      // "undefined" into the list; seen live 6 Dec: 2,209 asked, the list empty five minutes later). The
+      // dictionary behind the list keeps them, and it is what the game's own friends panel filters with
+      // (BaseSendInfo.filter). Without it a new engine or a reloaded page asked every neighbor a second time.
+      const askedList = new Set((safe(() => wi.getUserIdList()) || []).map(String)), askedDict = safe(() => wi._userIDDict) || {};
+      const me = String(safe(() => lm().AppData.uid) || "");
+      // every neighbor, active or not; whoever a stopped round missed gets it on the next one
+      const pool = [...(safe(() => fm.allNeighbors) || []), ...(safe(() => fm.activeNeighbors) || [])];
+      const uids = [...new Set(pool.map((u) => String(safe(() => u.uid) || "")))].filter((u) => u && u !== me && !askedList.has(u) && !askedDict[u]);
+      if (!uids.length) askedOn(day);
+      const asks = uids.length ? askPlan(uids.length, day) : [];
+      let sent = 0, at = 0, failed = false;
+      const said = [];
+      for (const a of asks) {
+        const part = uids.slice(at, at + a.n);
+        at += part.length;
+        let got = 0;
+        for (let i = 0; i < part.length && !stopped() && !failed; i += 50) {
+          const batch = part.slice(i, i + 50);
+          if (!tryDo(() => { wi.addUsers(batch); ib.callServerSendwish([{ giftId: a.id, ids: batch }]); })) { failed = true; break; }
+          got += batch.length;
           await sleep(jitter(1500));
         }
-        if (sent) { add(done, "social"); decide(`🙏 طلبت ${item.name} من ${sent} جار (بكرة ${itemCfg(items[(day + 1) % items.length])?.name || ""})`); }
+        sent += got;
+        if (got) said.push(`${a.name} من ${got}${a.why === "need" ? ` (${NEED_FOR[a.rank] || NEED_FOR[2]})` : a.why === "fill" ? ` (عندك ${a.have})` : ""}`);
+        if (failed || stopped()) break;
+      }
+      if (uids.length && !failed && !stopped() && sent >= asks.reduce((a, x) => a + x.n, 0)) askedOn(day);
+      if (sent) {
+        add(done, "social");
+        status.asks = { at: Date.now(), sent, items: asks.slice(0, 12).map((a) => ({ name: a.name, why: a.why, rank: a.rank, n: a.n })) };
+        decide(`🙏 طلبت من ${sent} جار: ${said.slice(0, 8).join("، ")}${said.length > 8 ? ` و${said.length - 8} صنف كمان` : ""}`);
       }
     }
+  }
+
+  // ---- what to ask the neighbors for, in the player's order (6 Dec) ----
+  //  1) what machines and animal habitats on every farm still miss to be finished or upgraded: they come before
+  //     everything else
+  //  2) the same for the warehouses, then for every other building
+  //     (1 and 2 from the game's own map data, AppData.allSceneMap: currentMaterials [{id, qty}] against
+  //     obtained_materials {id: n}, with the gift box counted as already on the way. Only items the game itself
+  //     shows an "ask" button for: ConstructionItem shows it for a giftable material of a building that stands on
+  //     the farm and is still short of it. A machine or an animal of the shop that was not bought yet has no such
+  //     button anywhere in the game, so its materials are not asked for before it is placed; once it is, they
+  //     are in 1.)
+  //  3) every item of the game's free gifts page (LoginModel.free_gift_config) the player holds fewer than the
+  //     minimum of (100 unless set): the materials first (only neighbors give them), then the crops and products,
+  //     the lowest first
+  //  4) nothing is short: the player's own items (white fence / strawberry pie), one a day in turn
+  // The number of requests does not change: every neighbor is still asked once a day, in batches of 50. Only what
+  // each batch asks for does.
+  const needRank = (owner) => {
+    const t = owner && owner.type;
+    if (t === "gear" || t === "animals") return 0;
+    return /storehouse|machinehouse/i.test(String((owner && owner.kind) || "")) ? 1 : 2;
+  };
+  function buildNeeds() {
+    const gifts = safe(() => lm().AppData.gifts) || {}, need = new Map();
+    for (const [sid, list] of Object.entries(safe(() => lm().AppData.allSceneMap) || {})) {
+      for (const mo of list || []) {
+        if (!mo || !Array.isArray(mo.currentMaterials) || mo.currentFinish === true) continue;
+        const got = mo.obtained_materials || {}, owner = itemCfg(mo.itemid ?? mo.id), rank = needRank(owner);
+        for (const m of mo.currentMaterials) {
+          const id = Number(m && m.id), miss = (Number(m && m.qty) || 0) - (Number(got[id]) || 0);
+          if (!id || miss <= 0) continue;
+          const e = need.get(id) || { id, missing: 0, rank: 9, for: [] };
+          e.missing += miss;
+          e.rank = Math.min(e.rank, rank); // an item two owners wait for goes with the more important one
+          e.for.push({ rank, label: `${(owner && owner.name) || "مبنى"} (${sceneName(Number(sid))})` });
+          need.set(id, e);
+        }
+      }
+    }
+    return [...need.values()].map((e) => {
+      const ic = itemCfg(e.id) || {}, inBox = Number(gifts[e.id]) || 0;
+      const owners = [...new Set(e.for.sort((a, b) => a.rank - b.rank).map((x) => x.label))];
+      return { id: e.id, name: ic.name || String(e.id), missing: Math.max(0, e.missing - inBox), inBox, askable: !!ic.giftable, rank: e.rank, for: owners.slice(0, 3) };
+    }).filter((x) => x.missing > 0).sort((a, b) => a.rank - b.rank || a.missing - b.missing);
+  }
+  const askMin = () => Math.max(0, Number(cfg.askMin ?? 100) || 0);
+  function giftsLow() {
+    const min = askMin(), lvl = playerLevel(), gifts = safe(() => lm().AppData.gifts) || {};
+    if (!min) return [];
+    return (safe(() => lm().free_gift_config) || []).filter((c) => c && c.id != null && c.giftable !== false && (!lvl || (Number(c.gift_level) || 0) <= lvl))
+      .map((c) => ({ id: Number(c.id), name: c.name || String(c.id), made: c.type === "materials" ? 0 : 1, have: (Number(gifts[c.id]) || 0) + (Number(safe(() => lm().getStorageQtyById(Number(c.id)))) || 0) }))
+      .filter((x) => x.have < min).sort((a, b) => a.made - b.made || a.have - b.have);
+  }
+  function askPlan(pool, day) {
+    const out = [];
+    let left = pool;
+    const put = (x, why, n) => { n = Math.min(n, left); if (n > 0) { out.push({ id: x.id, name: x.name, why, n, have: x.have, rank: x.rank }); left -= n; } };
+    // about 10 neighbors for every piece that is missing (most don't answer), in whole batches; buildNeeds comes
+    // sorted: machines and habitats, the warehouses, the other buildings
+    for (const x of buildNeeds().filter((x) => x.askable)) put(x, "need", Math.max(50, Math.ceil(x.missing * 10 / 50) * 50));
+    const taken = new Set(out.map((x) => x.id));
+    const low = giftsLow().filter((x) => !taken.has(x.id));
+    if (low.length && left > 0) {
+      const each = Math.max(50, Math.floor(left / low.length / 50) * 50);
+      for (const x of low) put(x, "fill", each);
+      const first = out.find((x) => x.why === "fill");
+      if (first && left > 0) { first.n += left; left = 0; }
+    }
+    if (left > 0) {
+      const items = (Array.isArray(cfg.askItems) && cfg.askItems.length ? cfg.askItems : ASK_ITEMS).map(Number).filter(Boolean);
+      const it = itemCfg(items[day % items.length]);
+      if (it) put({ id: Number(it.id), name: it.name }, "default", left);
+    }
+    return out;
+  }
+
+  // what the next round would ask for with the farm as it is now (the popup shows it, nothing is sent)
+  function askPreview() {
+    const fm = safe(() => g.GF.friendsController.model), me = String(safe(() => lm().AppData.uid) || "");
+    const pool = new Set([...(safe(() => fm.allNeighbors) || []), ...(safe(() => fm.activeNeighbors) || [])].map((u) => String(safe(() => u.uid) || "")).filter((u) => u && u !== me)).size;
+    if (!pool) return null;
+    const day = Math.floor(serverNow() / 86400), when = day === lastAskDay ? day + 1 : day;
+    return { neighbors: pool, tomorrow: when !== day, items: askPlan(pool, when).slice(0, 12).map((a) => ({ name: a.name, why: a.why, rank: a.rank, n: a.n })) };
+  }
+
+  // ---------- the second agent: the scout ----------
+  // The farmer (planting, harvesting, animals, machines, selling) is everything above. The scout takes the rest
+  // of the game between the farmer's rounds: the market board, the NPC orders, the gift box, the inbox and the
+  // neighbors, the events it knows, the greenery of the water farm and what buildings wait for. One account has
+  // one pair of hands, so the two never tap at the same time: the scout works at the end of a farmer's round.
+  // It also writes what it saw to status.scout (popup: 🔭), with the things only the player can do.
+  let scoutAt = 0, scoutSaid = "", lastGreen = null;
+  function marketReport(s) {
+    const model = safe(() => g.GF.shipOrderModel), data = safe(() => model.shiporders.data) || [];
+    if (!model || !data.length) return null;
+    const consumed = consumedAll(s), crops = cropIds(s), seeds = seedOfProduct(), made = safe(() => madeAll(s)) || new Map();
+    const rows = new Map();
+    for (const it of data) {
+      if (!it || it.finish) continue;
+      const id = Number(it.id), r = rows.get(id) || { id, name: itemCfg(id)?.name || String(id), crates: 0, need: 0, coins: 0 };
+      r.crates++; r.need += Number(it.num) || 0; r.coins += Number(it.coins) || 0;
+      rows.set(id, r);
+    }
+    const list = [...rows.values()].map((r) => {
+      const q = storageQty(s.ctrl, r.id), have = q === Infinity ? 0 : q;
+      const state = have >= r.need && canGive(s, r.id, r.need, consumed, crops) ? "ready" : have >= r.need ? "kept" : seeds.has(r.id) ? "grow" : made.has(r.id) ? "making" : "cant";
+      return { name: r.name, crates: r.crates, need: r.need, have, coins: r.coins, state };
+    });
+    return { open: !!safe(() => model.isCanUse()), waiting: !!safe(() => model.isFreezing()), crates: data.length, done: data.filter((it) => it && it.finish).length, rows: list };
+  }
+  function scoutReport(s) {
+    const todo = [];
+    const market = safe(() => marketReport(s));
+    for (const r of (market && market.rows) || []) if (r.state === "cant") todo.push(`🚚 طلب السوق «${r.name}» ×${r.need} (${fmt(r.coins)} 🪙): مفيش عندك حاجة بتعمله`);
+    const water = safe(() => greenReport(Number(FS().SCENE_WATER) === currentScene() ? s : null)) || null;
+    if (water) { if (water.pick) lastGreen = { pick: water.pick, days: water.days }; else if (lastGreen) { water.pick = lastGreen.pick; water.days = lastGreen.days; } }
+    if (water) { safe(() => shopConsumers(s)); water.shopsWaiting = shopsWaiting; }
+    for (const x of (water && water.ready) || []) todo.push(`🌿 الخضرة تكفي «${x.title}»${x.coins ? ` — محتاج كمان ${fmt(x.coins)} 🪙` : ""}${x.level ? ` ومستوى مياه ${x.level}` : ""} (التوسيع بإيدك)`);
+    const build = safe(() => buildNeeds()) || [];
+    for (const x of build.filter((x) => !x.askable).slice(0, 4)) todo.push(`🧱 ${x.name} ×${x.missing} لـ ${x.for[0]}: مابيتطلبش من الجيران (شراء أو صناعة)`);
+    const events = [];
+    const gm = safe(() => g.GF.gooseController.gooseModel || g.GF.gooseController.model);
+    if (gm && safe(() => gm.data)) events.push({ name: "🪿 الوزة الذهبية", note: `أكل ذهبي: ${fmt(Number((safe(() => lm().AppData.gifts) || {})[Number(safe(() => gm.food_id))]) || 0)}` });
+    const hm = safe(() => g.GF.halloweenEvent2020Controller.selfModel);
+    if (hm && safe(() => hm.data) && !safe(() => hm.isEnd)) events.push({ name: "🎃 حدث الخريف", note: feat("eventSignIn") ? "تسجيل الدخول اليومي شغال" : "تسجيل الدخول مقفول (الوضع الحذر)" });
+    const tm = safe(() => findInstance("TradeOrderController").tradeOrderModel);
+    const trade = (safe(() => tm.data) || []).filter((o) => o && o.hasData).length;
+    const low = safe(() => giftsLow()) || [];
+    return { at: Date.now(), market, trade, water, events, todo: todo.slice(0, 8),
+      // (what the neighbors can be asked for comes first: with a dozen habitats each waiting for one bought piece,
+      // the popup's "asked from the neighbors" line never got an item; seen live 6 Dec)
+      build: [...build.filter((x) => x.askable), ...build.filter((x) => !x.askable)].slice(0, 12).map((x) => ({ name: x.name, missing: x.missing, askable: x.askable, rank: x.rank, for: x.for[0] })),
+      gifts: { min: askMin(), low: low.length, lowest: low.slice(0, 6).map((x) => ({ name: x.name, have: x.have })), asking: feat("askNeighbors"), last: status.asks || null, next: safe(() => askPreview()) || null } };
+  }
+  async function scoutRound(s, done) {
+    try { await tradeOrders(s, done); } catch (e) { warn("الطلبات: " + String(e && e.message).slice(0, 60)); }
+    try { await shipOrders(s, done); } catch (e) { warn("السوق: " + String(e && e.message).slice(0, 60)); }
+    try { await claimGiftCoins(done); } catch (e) { warn("الهدايا: " + String(e && e.message).slice(0, 60)); }
+    try { await socialChores(done); } catch (e) { warn("البريد والطلبات: " + String(e && e.message).slice(0, 60)); }
+    try { await craftFloral(scan() || s, done); } catch (e) { warn("تنسيق الزهور: " + String(e && e.message).slice(0, 60)); }
+    try { await eventChores(done); } catch (e) { warn("الأحداث: " + String(e && e.message).slice(0, 60)); }
+    // once a minute; sooner on the water farm while the greenery crop isn't known yet (it can only be worked
+    // out there, and a short visit right after a report on another farm would leave the popup without it)
+    const noPick = !lastGreen && greenWanted() && Number(safe(() => FS().SCENE_WATER)) === currentScene();
+    if (Date.now() - scoutAt < 60000 && status.scout && !noPick) return;
+    scoutAt = Date.now();
+    const rep = safe(() => scoutReport(scan() || s));
+    if (!rep) return;
+    status.scout = rep;
+    // what only the player can do goes to the log when it changes
+    const say = rep.todo.join(" • ");
+    if (say && say !== scoutSaid) decide(`🔭 الكشّاف: ${say}`);
+    scoutSaid = say;
   }
 
   // ---- time-limited events, free parts only (read from the live game, 17 Oct) ----
@@ -1602,17 +2195,20 @@
     if (!feat("events")) return;
     const gifts = () => safe(() => lm().AppData.gifts) || {};
     const gc = safe(() => g.GF.gooseController), gm = gc && (gc.gooseModel || gc.model);
-    if (gc && gm && typeof gc.feed === "function" && !gm.auto && safe(() => gm.getFeedState()) === 1) {
-      const food = Number(gm.food_id), have = Number(gifts()[food]) || 0;
-      const qty = Math.min(Number(gm.each_feed_max) || 8, have);
-      if (qty >= (Number(gm.each_feed_min) || 3) && safe(() => gc.feed(food, qty)) === true) {
+    // When the event isn't running for this player the model has no data, and its getters (auto, score, ...)
+    // throw (seen live 30 Nov: "Cannot read properties of undefined (reading 'goose')" on every cycle).
+    const gooseOn = !!(gm && safe(() => gm.data));
+    if (gooseOn && typeof gc.feed === "function" && !safe(() => gm.auto) && safe(() => gm.getFeedState()) === 1) {
+      const food = Number(safe(() => gm.food_id)), have = Number(gifts()[food]) || 0;
+      const qty = Math.min(Number(safe(() => gm.each_feed_max)) || 8, have);
+      if (food && qty >= (Number(safe(() => gm.each_feed_min)) || 3) && safe(() => gc.feed(food, qty)) === true) {
         add(done, "events");
         decide(`🪿 أكّلت الوزة الذهبية ${qty} (فاضل ${fmt(have - qty)})`);
         await sleep(4000); // the eggs come back from the server
       }
     }
-    if (gc && gm && typeof gc.smashEgg === "function") {
-      for (const egg of [].concat(gm.golden_egg || [])) {
+    if (gooseOn && typeof gc.smashEgg === "function") {
+      for (const egg of [].concat(safe(() => gm.golden_egg) || [])) {
         const n = Number(gifts()[Number(egg)]) || 0;
         if (n > 0 && !stopped() && tryDo(() => gc.smashEgg(Number(egg), n, () => {}))) {
           add(done, "events");
@@ -1622,7 +2218,8 @@
       }
     }
     const hc = safe(() => g.GF.halloweenEvent2020Controller), hm = hc && hc.selfModel;
-    if (hm && hm.data && hm.data.signIn && !safe(() => hm.isEnd)) {
+    const hData = hm && safe(() => hm.data);
+    if (feat("eventSignIn") && hData && hData.signIn && !safe(() => hm.isEnd)) {
       const today = Number(hm.todayDate);
       const e = (safe(() => hm.getSignInData()) || []).find((x) => Number(x.date) === today);
       if (e && !e.rewardTime && tryDo(() => {
@@ -1673,16 +2270,13 @@
     const need = Math.max(1, maxR(m)) * 3;
     const score = (i) => {
       const raw = Number(rm[0][i]), prod = Number(prods[i]);
-      if (!raw || !prod) return -Infinity;
+      if (!raw || !prod || fullOf(prod)) return -Infinity; // (the barn is full of it: see "enough is enough")
       // the variable input must be spare: a few refills on top of what other machines eat in a day
       const spare = have(raw) - Math.ceil((consumed.get(raw) || 0) * STOCK_HOURS * (i === cur ? 0 : 1));
       if (spare < need) return -Infinity;
       let v = sellValue(prod) - sellValue(raw) - fixed.reduce((a, id) => a + sellValue(id), 0);
       // a product other machines are waiting for (eaten and short) beats any sale margin
       if (consumed.has(prod) && have(prod) < Math.ceil(consumed.get(prod) * STOCK_HOURS)) v += 100000;
-      // the model's choice for this machine comes next
-      const want = (safe(() => cfg.playbook.machineProducts) || []).find((x) => x && x.machine === nameOf(m));
-      if (want && (itemCfg(prod)?.name || "") === want.product) v += 50000;
       return v;
     };
     const curScore = score(cur);
@@ -1694,8 +2288,8 @@
     }
     if (best === cur || bestScore === -Infinity) return null;
     // switch when the current product can't run, feeds a short input, or pays clearly more (absolute margin, sign-safe)
-    if (curScore !== -Infinity && bestScore < 50000 && bestScore - curScore < Math.max(5, Math.abs(curScore) * 0.15)) return null;
-    return { i: best, from: cur, raw: Number(rm[0][best]), prod: Number(prods[best]), name: itemCfg(prods[best])?.name || prods[best], fromName: itemCfg(prods[cur])?.name || prods[cur], short: bestScore >= 100000, byModel: bestScore >= 50000 && bestScore < 100000 };
+    if (curScore !== -Infinity && bestScore < 100000 && bestScore - curScore < Math.max(5, Math.abs(curScore) * 0.15)) return null;
+    return { i: best, from: cur, raw: Number(rm[0][best]), prod: Number(prods[best]), name: itemCfg(prods[best])?.name || prods[best], fromName: itemCfg(prods[cur])?.name || prods[cur], short: bestScore >= 100000, stuck: curScore === -Infinity, full: !!fullOf(Number(prods[cur])) };
   }
   async function switchMachines(s, done) {
     if (!feat("machineSwitch")) return;
@@ -1719,7 +2313,7 @@
       });
       if (okSw) {
         switchedAt.set(key, Date.now());
-        decide(`🔁 غيّرت ${nameOf(m)} من ${ch.fromName} لـ ${ch.name}${ch.short ? " (مكن تانية مستنياه)" : ch.byModel ? " (حسب كتيّب الـ AI)" : " (أربح)"}`);
+        decide(`🔁 غيّرت ${nameOf(m)} من ${ch.fromName} لـ ${ch.name}${ch.short ? " (مكن تانية مستنياه)" : ch.full ? " (المخزن مليان من المنتج القديم)" : ch.stuck ? " (خامة المنتج القديم خلصت من المخزن)" : " (أربح)"}`);
       }
     }
   }
@@ -1803,7 +2397,9 @@
     // "hungry" = something the bot can really do: products to collect, or an empty slot whose food is in the barn
     const canServe = (o) => {
       const m = cls(o) === "Machine";
-      return toCollect(o) > 0 || slotsOf(o, m).some((sl) => sl.food && toFill(o, m, sl) > 0 && storageQty(s.ctrl, sl.food) > 0);
+      if (toCollect(o) > 0) return true;
+      if (pauseFeeding() || overfull(o, m) || (!m && (wasteful(o) || seedFood(o)))) return false; // not fed on purpose
+      return slotsOf(o, m).some((sl) => sl.food && toFill(o, m, sl) > 0 && storageQty(s.ctrl, sl.food) > 0);
     };
     const hungry = [...s.animals, ...s.machines].filter(canServe).length;
     return {
@@ -1812,25 +2408,27 @@
       plants: s.plants.length, trees: s.trees.length, animals: s.animals.length, machines: s.machines.length,
       nextReadyAt: next === Infinity ? null : next,
       events: events.filter((e) => e.t > now).sort((a, b) => a.t - b.t).slice(0, 80),
-      income: Math.round(safe(() => farmIncome(s).total) || 0)
+      income: Math.round(safe(() => farmIncome(s).total) || 0),
+      campaign: focus() === "crops" ? safe(() => campaignLeft(s)) || null : null
     };
   }
   // what a farm has waiting by time t: animals / machines count double (every minute they wait
   // they don't produce), crops count their sale value
-  const valueBy = (b, t) => (b && b.events ? b.events.reduce((n, e) => n + (e.t <= t ? e.v * (e.live ? 2 : 1) : 0), 0) : 0);
+  // (4x with the production focus, same as crops with the crops focus)
+  const liveWeight = () => (focus() === "production" ? 4 : focus() === "crops" ? 1 : 2);
+  const valueBy = (b, t) => (b && b.events ? b.events.reduce((n, e) => n + (e.t <= t ? e.v * (e.live ? liveWeight() : 1) : 0), 0) : 0);
   let lastMemSent = 0;
   function sendFarmMemory() {
     if (Date.now() - lastMemSent < 120000) return;
     lastMemSent = Date.now();
     const maps = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v instanceof Map ? [...v] : v instanceof Set ? [...v] : v]));
-    send("farmMemory", { memory: JSON.parse(JSON.stringify({ at: Date.now(), sceneKnow, sceneBoard, visitLog, sceneUse: maps(sceneUse), sceneInputs: maps(sceneInputs) })) });
+    send("farmMemory", { memory: JSON.parse(JSON.stringify({ at: Date.now(), plan: planOn() ? planNow : null, askDay: lastAskDay, sceneKnow, sceneBoard, visitLog, sceneUse: maps(sceneUse), sceneInputs: maps(sceneInputs) })) });
   }
   function recordScene(s) {
     const sum = summarizeScene(s);
     sceneBoard[sum.id] = sum;
     later(sendFarmMemory, 50);
     safe(() => { sceneKnow[sum.id] = snapshotScene(s); });
-    status.know = safe(() => knowStatus()) || status.know;
     const owned = ownedScenes();
     status.scenes = owned.map((id) => ({ ...(sceneBoard[id] || { id, name: sceneName(id), visitedAt: 0 }), current: id === sum.id }));
     status.sceneNote = owned.length < 2 ? "اللعبة مبلّغة عن مزرعة واحدة بس — لو عندك مزارع تانية ابعتلي تقرير الإمكانيات" : "";
@@ -1850,20 +2448,14 @@
     const curNext = cur && cur.nextReadyAt ? cur.nextReadyAt : Infinity;
     const curSoonValue = cur ? valueBy(cur, tNow + 120) : 0;
     const curSoon = !!cur && (cur.hungry > 0 || curSoonValue > 0);
-    const minMin = Number(cfg.playbook && cfg.playbook.sceneMinMin) || Number(cfg.scenes.minMin) || 3;
+    const minMin = Number(cfg.scenes.minMin) || 3;
     const minDwell = curSoon ? minMin : Math.min(0.5, minMin);
     if (dwellMin < minDwell) return false;
     const others = list.filter((id) => id !== curId);
     let target = null, why = "";
-    const pref = plan()?.preferScene;
-    if (pref) {
-      const want = others.find((id) => sceneName(id) === pref || sceneName(id).includes(String(pref)) || String(pref).includes(sceneName(id).replace("المزرعة ", "")));
-      if (want != null && (!sceneBoard[want] || now - sceneBoard[want].visitedAt > 30 * 60000)) { target = want; why = "خطة الـ AI بتفضّلها"; }
-    }
     const unvisited = others.filter((id) => !sceneBoard[id]);
     const boards = others.map((id) => sceneBoard[id]).filter(Boolean);
-    if (target != null) { /* plan decided */ }
-    else if (unvisited.length) { target = unvisited[0]; why = "لسه ماشفتهاش"; }
+    if (unvisited.length) { target = unvisited[0]; why = "لسه ماشفتهاش"; }
     else {
       // money waiting right now on every other farm (live = animals / machines that stopped)
       const waiting = boards.map((b) => ({ b, v: valueBy(b, tNow) + (b.hungry > 0 ? 1 : 0) }))
@@ -1915,9 +2507,9 @@
     return true;
   }
 
-  // ---------- knowledge for training the AI ----------
-  // On every visit the agent writes down what that farm has and what everything costs and pays.
-  // When every farm was seen, the AI studies it once and writes a playbook the agent then follows alone.
+  // ---------- what the agent knows about every farm ----------
+  // On every visit the agent writes down what that farm has, eats and makes: the barn is shared, so planting
+  // and selling on one farm go by the needs of all of them (sceneKnow). knowledge() is a read-only view of it.
   const sceneKnow = {}; // sceneId -> snapshot of the last visit
   const nm = (id) => itemCfg(id)?.name || String(id);
   const fin = (q) => (q === Infinity || q == null ? null : Number(q));
@@ -1964,27 +2556,16 @@
       // by game ids, for planting on the OTHER farms (they share the barn): what each consumer here eats,
       // the recipes of the machines here, and the use per hour
       needIds: [...usefulAnimals(s).map((a) => [Number(safe(() => a.configData.raw_material)) || 0, maxR(a) * BUFFER_FILLS, nameOf(a)]),
-        ...s.machines.flatMap((m) => slotsOf(m, true).map((sl) => [Number(sl.food) || 0, maxR(m) * BUFFER_FILLS, nameOf(m)]))].filter((x) => x[0]),
+        ...usefulMachines(s).flatMap((m) => slotsOf(m, true).map((sl) => [Number(sl.food) || 0, maxR(m) * BUFFER_FILLS, nameOf(m)]))].filter((x) => x[0]),
+      makeIds: [...(safe(() => productionPerHour(s)) || new Map()).entries()].map(([id, v]) => [id, Math.round(v * 100) / 100]),
       recipeIds: [...machineRecipes(s.machines).entries()].map(([pr, r]) => [pr, r.raws]),
       useIds: [...use.entries()].map(([id, n]) => [id, Math.round(n * 100) / 100]),
+      heldIds: [...(safe(() => pausedFoods(s)) || [])],
       valueIds: [...(safe(() => valuePerHour(s)) || new Map()).entries()].map(([id, v]) => [id, Math.round(v)]),
       eatsPerHour: [...use.entries()].sort((a, b) => b[1] - a[1]).slice(0, 15)
         .map(([id, n]) => ({ item: nm(id), perHour: Math.round(n * 10) / 10, have: fin(storageQty(s.ctrl, id)) })),
       income: safe(() => goalReport(s).income) || null
     };
-  }
-  function knowStatus() {
-    const owned = ownedScenes();
-    const missing = owned.filter((id) => !sceneKnow[id]).map(sceneName);
-    const kinds = new Set();
-    for (const k of Object.values(sceneKnow)) for (const list of [k.machines, k.animals, k.trees]) for (const x of list || []) kinds.add(x.name);
-    const seedNames = new Set();
-    for (const k of Object.values(sceneKnow)) for (const x of [...(k.landSeeds || []), ...(k.waterSeeds || [])]) seedNames.add(x.seed);
-    // changes only when the game really changes: level, farms, new kinds of machines / animals / trees, new seeds
-    const fp = [playerLevel(), owned.join(","), [...kinds].sort().join(","), [...seedNames].sort().join(",")].join("|");
-    let h = 0;
-    for (let i = 0; i < fp.length; i++) h = (h * 31 + fp.charCodeAt(i)) | 0;
-    return { complete: owned.length > 0 && !missing.length, missing, seen: owned.length - missing.length, of: owned.length, fp: String(h >>> 0) };
   }
   function knowledge() {
     const s = scan();
@@ -1994,14 +2575,13 @@
       .filter((x) => x.qty > 0).sort((a, b) => b.qty * b.sell - a.qty * a.sell).slice(0, 60);
     const goal = s ? safe(() => goalReport(s)) : null;
     return {
-      know: knowStatus(),
       player: { level: playerLevel(), coins: coins(), op: Number(safe(() => lm().AppData.op)) || null, coinsPerHour: Math.round(coinsPerHour() || 0) || null,
         goal: goalCoins(), workHours: cfg.rest && cfg.rest.on ? `${cfg.rest.from}-${cfg.rest.to}` : "24h" },
       farms: ownedScenes().map((id) => sceneKnow[id] || { name: sceneName(id), notSeenYet: true }),
       barn,
       dryer: safe(() => dryMachine()) || null,
       investments: ((goal && goal.invest) || []).map((x) => ({ name: x.name, type: x.type, price: x.price, perHour: Math.round(x.perHour), paybackHours: Math.round(x.paybackH) })),
-      settings: { stockTarget: stockTarget(), sellReserve: Number(cfg.sell?.reserve) || 0, orderMinRatio: Number(cfg.orderMinRatio) || 1 },
+      settings: { stockTarget: stockTarget(), campaignTarget: campaignTarget(), sellReserve: Number(cfg.sell?.reserve) || 0, orderMinRatio: Number(cfg.orderMinRatio) || 1 },
       recentDecisions: (status.decisions || []).slice(0, 10).map((d) => d.text),
       warnings: status.warnings || [],
       // things only the player can do: better product on a machine, machines idle for lack of an input
@@ -2014,6 +2594,7 @@
       idleNoInput: (status.warnings || []).filter((w) => /^مفيش خامات لـ /.test(w)).map((w) => w.replace(/^مفيش خامات لـ /, "")),
       revisitHoursHere: Math.round(revisitHours() * 100) / 100,
       fertilizerTools: s ? (s.tools || []).filter((t) => cls(t) === "Fertilizer" && Number(t.uses_left) > 0).length : 0,
+      ledger: s ? safe(() => ledger(s)) || [] : [], // every item: have / eaten per hour / made per hour / hours left
       totals: status.totals
     };
   }
@@ -2062,8 +2643,10 @@
     }
   }
 
+  let lastFundMsg = "", lastFundAt = 0;
   async function plantPool(s, done, picked, water) {
     const mode = cfg.seedMode || "agent";
+    const fc = mode === "agent" && !picked ? focus() : "balanced";
     const label = water ? "مائية" : "عادية";
     const fits = (c) => c && isWaterSeed(c) === !!water;
     let fallback = picked
@@ -2087,10 +2670,29 @@
       }
       for (const x of p.plan) jobs.push({ seed: x.seed, n: x.n, crit: true });
       if (p.left > 0 && mode === "agent") {
-        const st = safe(() => stockPlan(s, p.left, water));
+        // crops focus: the campaign takes the place of the stock share (every crop up to its target, in order)
+        // (not on water soil while greenery is being saved: those crops are traded, the campaign would never fill up)
+        const cp = fc === "crops" && !(water && greenWanted()) ? safe(() => campaignPlan(s, p.left, water)) : null;
+        if (cp && cp.jobs.length) {
+          for (const j of cp.jobs) jobs.push({ seed: j.seed, n: j.n, crit: j.crit });
+          p.left = cp.left;
+          decide(`🌾 حملة الزراعة (${label}): ${cp.jobs.slice(0, 6).map((j) => `${j.seed.name} ×${j.n} (عندك ${fmt(j.qty)}/${fmt(j.target)}${j.used ? `، بيتستهلك ${fmt(j.used)}/س` : ""})`).join(" • ")}` +
+            (cp.remaining > cp.jobs.length ? ` — وبعدهم ${cp.remaining - cp.jobs.length} محصول` : ""));
+        }
+        const st = fc === "crops" ? null : safe(() => stockPlan(s, p.left, water));
         if (st && st.jobs.length) {
           for (const j of st.jobs) { jobs.push({ seed: j.seed, n: j.n, crit: j.crit }); p.left -= j.n; }
           decide(`📦 للمخزون (${label}): ${st.jobs.map((j) => `${j.seed.name} ×${j.n} (عندك ${fmt(j.qty)}/${fmt(j.target)}${j.used ? `، بيتستهلك ${fmt(j.used)}/س` : ""})`).join(" • ")}`);
+        }
+      }
+      // water soil left after what the water animals eat: the crop that brings the most greenery a day, to be
+      // traded in the drying house, until the next expansion's greenery is saved
+      if (water && p.left > 0 && mode === "agent") {
+        const gg = safe(() => greenGoal()), gk = gg ? safe(() => greenPick(s)) : null;
+        if (gk) {
+          jobs.push({ seed: gk.seed, n: p.left });
+          decide(`🌿 للخضرة (مائية): ${gk.seed.name} ×${p.left} — ~${fmt(gk.perDay)} خضرة في اليوم بالمبادلة (معاك ${fmt(greenery())} من ${fmt(gg.greenery)} لـ «${gg.title}»)`);
+          p.left = 0;
         }
       }
       if (p.left > 0 && mode === "agent") {
@@ -2100,23 +2702,6 @@
           p.left = ip.left;
           decide(`🐄⚙️ للحيوانات والمكن اللي بتكسب (${label}): ${ip.jobs.map((j) => `${j.seed.name} ×${j.n} (بيطلّع ${fmt(j.value)} 🪙/س، عندك ${fmt(j.qty)})`).join(" • ")}`);
         }
-      }
-      const sp = mode === "agent" ? plan()?.seedPlan : null;
-      if (p.left > 0 && Array.isArray(sp) && sp.length) {
-        const total = p.left, named = [], dropped = [];
-        // the AI's pick must still pay close to the best seed by the game's own prices (>= 75% per hour)
-        const ranked = safe(() => rankSeeds(s, water)) || [];
-        const bestRate = ranked.length ? ranked[0].rate : 0;
-        const rateOf = (seed) => (ranked.find((r) => String(r.seed.id) === String(seed.id)) || {}).rate || 0;
-        for (const x of sp) {
-          const seed = findSeedByName(s, x.seed);
-          if (!seed || !fits(seed)) continue;
-          if (bestRate > 0 && rateOf(seed) < bestRate * 0.75) { dropped.push(seed.name); continue; }
-          const n = Math.min(p.left, Math.floor(total * Math.min(1, Math.max(0, Number(x.share) || 0))));
-          if (n > 0) { jobs.push({ seed, n }); p.left -= n; named.push(`${seed.name} ×${n}`); }
-        }
-        if (named.length) decide(`🧠 حسب خطة الـ AI (${label}): ${named.join(" • ")}`);
-        if (dropped.length) decide(`🧮 سيبت من خطة الـ AI (${label}): ${dropped.join("، ")} — ربحها في الساعة أقل من أحسن بذرة بكتير`);
       }
       // the evening before the player's stop time: the crops ranked by "until the bot is back" already favor
       // long ones that ripen by morning; say so once
@@ -2130,6 +2715,9 @@
           decide(`🌱 ${best.seed.name} ×${p.left} (${label}) — أعلى ربح: ${fmt(best.rate)} 🪙/ساعة ` +
             `(ربح ${fmt(best.profit)} كل ${best.hours < 1 ? Math.round(best.hours * 60) + " د" : best.hours.toFixed(1) + " س"}` +
             (best.realHours > best.hours + 0.2 ? `، هيتحصد بعد ${best.realHours.toFixed(1)} س` : "") + ")");
+        } else if (planOn() && !tier().flat) {
+          // rescue / build: no crop is planted without knowing what it pays; the plots wait for the next round
+          p.left = 0;
         } else {
           const alt = fallback || cheapest();
           if (alt) {
@@ -2141,7 +2729,7 @@
     } else if (fallback) {
       jobs.push({ seed: fallback, n: s.soils.length });
     }
-    if (!jobs.length) return warn(`مفيش بذرة ${label} تنفع هنا — اختار بذرة من القايمة`);
+    if (!jobs.length) return mode === "agent" && planOn() && !tier().flat ? undefined : warn(`مفيش بذرة ${label} تنفع هنا — اختار بذرة من القايمة`);
     // big batches, one after the other: a round plants 1-3 crops (the most important first: needs, stock,
     // inputs) on all the free soil instead of many small lots; the next harvest round takes the next crops.
     // A big lot keeps the machines / animals fed for days and every plot of it ripens and is harvested together.
@@ -2152,11 +2740,20 @@
         if (m) { m.n += j.n; m.crit = m.crit || j.crit; } else if (j.n > 0) merged.push({ ...j });
       }
       // inputs that are running out are never pushed to a later round (up to 6 crops a round)
+      // (crops campaign: up to 6 crops a round, in the campaign's own order, so no crop gets far more than it misses)
       merged.sort((a, b) => (b.crit ? 1 : 0) - (a.crit ? 1 : 0));
       const total = merged.reduce((a, j) => a + j.n, 0);
-      const keep = Math.max(total >= 300 ? 3 : total >= 100 ? 2 : 1, Math.min(6, merged.filter((j) => j.crit).length));
-      if (merged.length > keep) {
-        const kept = merged.slice(0, keep), dropped = merged.slice(keep);
+      const keep = fc === "crops" ? 6 : Math.max(total >= 300 ? 3 : total >= 100 ? 2 : 1, Math.min(6, merged.filter((j) => j.crit).length));
+      const kept = merged.slice(0, keep), dropped = merged.slice(keep);
+      // The kept crops take the soil of the dropped ones, but a lot never more than doubles: while the kept crops
+      // hold less than half of the round, the biggest dropped crop stays too. (Seen live, 6 Dec: 2 plots of
+      // watercress the barn was short of took the 62 plots of the greenery crop.)
+      while (fc !== "crops" && dropped.length && kept.length < 6 && kept.reduce((a, j) => a + j.n, 0) * 2 < total) {
+        const big = dropped.reduce((a, j) => (j.n > a.n ? j : a));
+        dropped.splice(dropped.indexOf(big), 1);
+        kept.push(big);
+      }
+      if (dropped.length) {
         const base = kept.reduce((a, j) => a + j.n, 0);
         let rest = total - base;
         // the freed soil goes to the kept crops in proportion, the most important one takes the remainder
@@ -2173,14 +2770,34 @@
     const priceOf = (seed) => Number(seed && seed.price) || 0;
     const planned = jobs.reduce((a, j) => a + j.n, 0);
     const want = jobs.reduce((a, j) => a + priceOf(j.seed) * j.n, 0);
-    if (coins() - reserveCoins < want && !stopped()) {
+    // (crops campaign: the barn is sold only for what is about to run out, never for stock nobody waits for)
+    // (rescue plan: the same, the barn is sold only for what the machines and animals are about to run out of)
+    const lean = planOn() && planNow === "rescue" && mode === "agent" && !picked;
+    const wantNow = fc === "crops" || lean ? jobs.filter((j) => j.crit).reduce((a, j) => a + priceOf(j.seed) * j.n, 0) : want;
+    if (coins() - reserveCoins < wantNow && !stopped()) {
       const before = coins();
-      await sellIfNeeded(scan() || s, done, want + reserveCoins).catch(() => {});
+      await sellIfNeeded(scan() || s, done, wantNow + reserveCoins).catch(() => {});
       if (coins() > before) decide(`💰 بعت من الحظيرة بـ ${fmt(coins() - before)} 🪙 علشان الزراعة (الخطة محتاجة ${fmt(want)})`);
     }
     let wallet = coins() - reserveCoins;
     if (!(coins() > 0) || wallet <= 0) return warn(`مفيش كوينز فوق الاحتياطي للزراعة (${label}) — مستني البيع`);
-    if (want > wallet) {
+    // The plan's working capital: what is urgent (needs of the machines / animals, inputs about to run out) may use
+    // every coin; stock and crops grown to be sold only use what is over it. The coins go down the plan in order,
+    // and a plot the coins don't reach stays empty until a sale: filling it with the cheapest seed would take the
+    // coins the next urgent seeds need.
+    const keep = mode === "agent" && !picked ? cashKeep() : 0;
+    const softWant = jobs.filter((j) => !j.crit).reduce((a, j) => a + priceOf(j.seed) * j.n, 0);
+    if (mode === "agent" && !picked && planOn() && (want > wallet || softWant > Math.max(0, wallet - keep))) {
+      let hard = wallet, funded = 0;
+      for (const j of jobs) {
+        const price = priceOf(j.seed), budget = j.crit ? hard : Math.max(0, hard - keep);
+        const can = price > 0 ? Math.min(j.n, Math.floor(budget / price)) : j.n;
+        j.n = can; hard -= can * price; funded += can;
+      }
+      const msg = `💸 ${tier().name}: معاك ${fmt(wallet)} والخطة محتاجة ${fmt(want)} — زرعت ${funded} أرض بالترتيب (حاجة المكن والحيوانات الأول)` +
+        (keep ? `، وسايب ${fmt(keep)} لبذور الأيام الجاية` : "") + (funded < planned ? ` — ${planned - funded} أرض فاضية لحد ما الفلوس تيجي` : "");
+      if (msg !== lastFundMsg || Date.now() - lastFundAt > 10 * 60000) { lastFundMsg = msg; lastFundAt = Date.now(); decide(msg); }
+    } else if (want > wallet) {
       // every plot gets at least the cheapest seed; the coins left upgrade plots in plan order
       // (machines/animals needs, stock, then profit), so no soil is left empty while coins remain
       const ch = cheapest(), base = priceOf(ch);
@@ -2297,7 +2914,11 @@
     const done = emptyTotals();
     let s = scan();
     if (!s || !s.ctrl) { step("⏳ مستني المزرعة تحمّل...", "waiting"); return done; }
+    if (!gameLoaded()) { step("⏳ مستني بيانات اللعبة تحمّل...", "waiting"); return done; }
+    status.scene = sceneName(currentScene()); // the popup's 📍 follows a farm change right away, not a cycle later
+    safe(() => updatePlan(s)); // which stage the farm is in decides the stock, the selling and the spending below
     const want = (k) => (only ? only === k : opt("do" + k));
+    const fc = only ? "balanced" : focus();
     const tendReady = async (i) => {
       // a big harvest: plant what it freed so far, an empty plot earns nothing
       if (i % 100 === 99 && want("Plant")) {
@@ -2310,10 +2931,18 @@
       if (want("Machines") && now.machines.some((m) => needsWork(m, true))) await tendMachines(now, done);
       if (want("Animals") && now.animals.some((a) => needsWork(a, false))) await tendAnimals(now, done);
     };
+    // production focus: machines and animals are served before the fields (and again below, after them)
+    if (fc === "production") {
+      try { await switchMachines(scan() || s, done); } catch (e) { warn("تغيير المنتج: " + String(e && e.message).slice(0, 60)); }
+      if (want("Machines")) await tendMachines(scan() || s, done);
+      if (want("Animals")) await tendAnimals(scan() || s, done);
+    }
     // 1) what is ripe comes first (a ripe plot earns nothing until it is harvested and planted again)
     if (!only && cfg.agent) { try { await emptyDryer(scan() || s, done); } catch (e) { warn("المجفف: " + String(e && e.message).slice(0, 60)); } }
     if (want("Harvest")) {
-      if (opt("harvestPlants")) await harvestPlants(scan() || s, done, only ? null : tendReady, !only && !!cfg.agent);
+      // a long harvest stops for the machines / animals every 25 plants (10 with the production focus, 50 with crops)
+      if (opt("harvestPlants")) await harvestPlants(scan() || s, done, only ? null : tendReady, !only && !!cfg.agent,
+        fc === "production" ? 10 : fc === "crops" ? 50 : 25);
       if (opt("harvestTrees")) await harvestTrees(scan() || s, done);
     }
     // 2) replant the freed soil right away (coins for seeds come first if they are short)
@@ -2327,7 +2956,7 @@
     }
     // 3) machines and animals — crops that ripen meanwhile still come first
     let cropsStuckUntil = 0; // ripe crops that can't be taken now (dryer / barn full): don't retry every 5 s
-    const cropsFirst = only || !want("Harvest") || !opt("harvestPlants") ? null : async () => {
+    const cropsFirst = only || fc === "production" || !want("Harvest") || !opt("harvestPlants") ? null : async () => {
       if (Date.now() < cropsStuckUntil) return false;
       const now = scan();
       if (!now || !now.readyPlants.length) return false;
@@ -2351,15 +2980,12 @@
     if (!only && cfg.agent) {
       s = scan() || s;
       try { await fertilize(s, done); } catch (e) { warn("السماد: " + String(e && e.message).slice(0, 60)); }
-      try { await tradeOrders(s, done); } catch (e) { warn("الطلبات: " + String(e && e.message).slice(0, 60)); }
-      try { await shipOrders(s, done); } catch (e) { warn("السوق: " + String(e && e.message).slice(0, 60)); }
-      try { await claimGiftCoins(done); } catch (e) { warn("الهدايا: " + String(e && e.message).slice(0, 60)); }
-      try { await socialChores(done); } catch (e) { warn("البريد والطلبات: " + String(e && e.message).slice(0, 60)); }
-      try { await craftFloral(scan() || s, done); } catch (e) { warn("تنسيق الزهور: " + String(e && e.message).slice(0, 60)); }
-      try { await eventChores(done); } catch (e) { warn("الأحداث: " + String(e && e.message).slice(0, 60)); }
+      // the farmer's round is over: the scout takes its turn (orders, market, gifts, inbox, neighbors, events)
+      try { await scoutRound(s, done); } catch (e) { warn("الكشّاف: " + String(e && e.message).slice(0, 60)); }
     }
     if (!only || only === "Sell") {
       const now = scan() || s;
+      safe(() => updatePlan(now)); // the orders / gifts above may have changed the coins
       await sellIfNeeded(now, done, want("Plant") ? plantingCost(now) : 0);
     }
     if (want("Plant")) {
@@ -2547,6 +3173,17 @@
     }
   }, 5000);
 
+  // An uncaught error in the game's page (kept by probe-main.js) goes to the log once per kind, with the place
+  // in the code it came from, so it can be followed up with its time and farm.
+  const gameErrorsSeen = new Set();
+  function noteGameErrors() {
+    for (const e of safe(() => window.__fmBgRunner.errorLog) || []) {
+      if (!e || gameErrorsSeen.has(e.text)) continue;
+      gameErrorsSeen.add(e.text);
+      decide(`⚠️ خطأ ظهر في صفحة اللعبة: ${String(e.text).replace(/^Uncaught\s+/, "")} — ${String(e.where || "").slice(0, 300)}`);
+    }
+  }
+
   // ---------- always-on loop ----------
   async function loop() {
     if (loopRunning) return;
@@ -2562,10 +3199,12 @@
         }
         unpause();
         status.bg = safe(() => ({ ...window.__fmBgRunner, hiddenNow: window.__fmRealHidden ? window.__fmRealHidden() : null })) || null;
-        if (stage() && atHome() && !busy) {
+        noteGameErrors();
+        if (stage() && atHome() && !busy && Date.now() >= holdUntil) {
           busy = true; stopFlag = false;
           try {
             await cycle(null);
+            safe(() => autoFocus(scan()));
             if (cfg.botOn && !restReason()) await maybeSwitchScene(status.lastScene);
           } catch (e) { warn("خطأ: " + String(e && e.message).slice(0, 80)); }
           finally { busy = false; }
@@ -2603,7 +3242,10 @@
       for (const [k, v] of Object.entries(f.visitLog || {})) if (!visitLog[k]) visitLog[k] = v;
       for (const [k, v] of Object.entries(f.sceneUse || {})) if (!sceneUse[k]) sceneUse[k] = new Map(v.map(([a, b]) => [Number(a), b]));
       for (const [k, v] of Object.entries(f.sceneInputs || {})) if (!sceneInputs[k]) sceneInputs[k] = new Set(v.map(Number));
-      status.know = safe(() => knowStatus()) || status.know;
+      // the plan the farm was in: leaving a plan needs more coins than entering it, so it must survive a reload
+      if (f.plan && PLANS[f.plan]) planNow = f.plan;
+      // the (server) day the neighbors were all asked: not asked again on that day, whatever the game remembers
+      if (Number(f.askDay) > 0) lastAskDay = Number(f.askDay);
     }
     if (Array.isArray(m.coinHistory)) coinHistory.push(...m.coinHistory.filter((x) => x && x.t && x.c));
     if (Array.isArray(m.decisions) && !status.decisions?.length) status.decisions = m.decisions.slice(0, 12);
@@ -2626,8 +3268,12 @@
   }
 
   function applyConfig(c) {
-    const wasOn = cfg.botOn;
+    const wasOn = cfg.botOn, wasFocus = focus();
     cfg = { ...cfg, ...c };
+    if (focus() !== wasFocus) {
+      decide(`🎚 التركيز بقى على: ${FOCUS_NAME[focus()]}`);
+      if (focus() === "crops") campaignSince = Date.now();
+    }
     safe(applyFps);
     status.on = !!cfg.botOn;
     if (cfg.botOn && !wasOn) loop();
@@ -2641,7 +3287,18 @@
     channel = e.data.channel; // the newest bridge wins
     restore(e.data.memory);
     applyConfig(e.data.__fmCfg);
+    checkProbe();
   };
+  // probe-main.js runs when the page loads. A game that was already open when the extension was installed
+  // never got it: nothing keeps the game running in a minimized / covered window there, and its "out of sync"
+  // alert would freeze the frame. One reload of the page fixes it; the bridge asks for it once (never in a loop).
+  let probeAsked = false;
+  function checkProbe() {
+    if (probeAsked || window.__fmBgRunner || !cfg.botOn) return;
+    probeAsked = true;
+    warn("اللعبة كانت مفتوحة قبل الإضافة — هعمل إعادة تحميل مرة واحدة علشان تكمّل وهي في الخلفية (أو اعمل F5)");
+    send("needProbe", {});
+  }
   window.addEventListener("message", onMessage);
 
   function dispose() {
@@ -2664,8 +3321,14 @@
       name: x.seed.name, price: Number(x.seed.price) || 0, sell: x.sell, n: x.n, hours: Math.round(x.hours * 10) / 10,
       profit: Math.round(x.profit), rate: Math.round(x.rate) }));
     const cheap = (water) => safe(() => seedsFor(s, water).filter(plantable).sort((a, b) => (Number(a.price) || 0) - (Number(b.price) || 0))[0]);
+    // the seed ranking, unguarded: when it comes back empty this says why (the error, or which step had nothing)
+    const rankCheck = (water) => {
+      try { return { found: allSeeds(s.plants).length, cached: seedCache ? seedCache.length : null, level: playerLevel(), seeds: seedsFor(s, water).length, paying: seedEconomics(s, water).length, ranked: rankSeeds(s, water).length }; }
+      catch (e) { return { error: String((e && e.stack) || e).slice(0, 500) }; }
+    };
     return {
       at: Date.now(), scene: sceneName(currentScene()), coins: coins(), busy, phase: status.phase, text: status.text,
+      rank: { land: rankCheck(false), water: rankCheck(true) },
       plants: s.plants.length, ready: s.readyPlants.length, readyNames: names(s.readyPlants),
       readyWater: s.readyPlants.filter((p) => goesToDryer(safe(() => p.configData.product))).length,
       soils: { land: s.soils.filter((o) => !isWaterSoil(o)).length, water: s.soils.filter((o) => isWaterSoil(o)).length },
@@ -2675,6 +3338,6 @@
       bestLand: econ(false), bestWater: econ(true), decisions: (status.decisions || []).map((d) => d.time + " " + d.text)
     };
   }
-  window.__farmBot = { version: VERSION, run, dispose, stop: () => { stopFlag = true; }, status: () => status, knowledge: () => JSON.parse(JSON.stringify(knowledge())), diag: () => JSON.parse(JSON.stringify(diag())) };
+  window.__farmBot = { version: VERSION, run, dispose, settle, stop: () => { stopFlag = true; }, status: () => status, knowledge: () => JSON.parse(JSON.stringify(knowledge())), diag: () => JSON.parse(JSON.stringify(diag())) };
   window.postMessage({ __fmHello: true }, location.origin);
 })();
