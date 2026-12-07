@@ -19,10 +19,6 @@
     // the game went out of sync in the last 6 hours: no turbo for now
     const desynced = lastReload && Date.now() - (lastReload.at || 0) < 6 * 3600000 && !/^(daily gift|quiet|first load)$/.test(lastReload.why || "");
     const speed = settings.botSpeed || "turbo";
-    // careful mode (on unless the player turns it off): the pace of a player's own taps, and only what the
-    // game's own buttons do. The parts where the extension fills in a request itself (floral crafting, the
-    // event sign-in) and the daily request to every neighbor stay off.
-    const careful = settings.careful !== false;
     // memory from before a reload / update: coin history, decisions, totals (max 1 day old)
     let memory = null;
     if (!memorySent && botStatus && Date.now() - (botStatus.updated || 0) < 24 * 3600000) {
@@ -41,7 +37,7 @@
         agent,
         botOn: agent ? !settings.paused : !!settings.botOn,
         interval: settings.botInterval || 5,
-        speed: careful ? "normal" : speed === "turbo" && desynced ? "fast" : speed,
+        speed: speed === "turbo" && desynced ? "fast" : speed,
         // what the agent leans to: balanced (default) / crops (stock campaign) / production
         focus: agent && ["crops", "production"].includes(settings.focus) ? settings.focus : "balanced",
         focusAuto: settings.focusAuto !== false, // the agent may start / end a crops campaign by itself
@@ -73,6 +69,7 @@
         // water farm: grow for greenery and trade it until the next expansion is covered (0 = the number the game asks for)
         water: { green: settings.waterGreen !== false, greenGoal: Number(settings.greenGoal) || 0 },
         askMin: Number(settings.askMin ?? 100) || 0, // neighbors are asked for every free gift held under this many
+        dayReload: settings.dailyReloadOn !== false, // the scout may ask for one reload when a new game day finds an old page
         gameFps: Number(settings.gameFps) || 0,
         orderMinRatio: Number(settings.orderMinRatio) || 1,
         features: {
@@ -82,11 +79,11 @@
           dryer: settings.fDryer !== false,
           giftCoins: settings.fGiftCoins !== false,
           social: settings.fSocial !== false,
-          // (the player may allow the daily neighbor requests alone while the rest of careful mode stays on)
-          askNeighbors: settings.fSocial !== false && settings.fAskNeighbors !== false && (!careful || settings.askInCareful === true),
-          crafts: settings.fCrafts !== false && !careful,
+          // each of these has its own switch in the popup (there is no careful mode over them any more)
+          askNeighbors: settings.fSocial !== false && settings.fAskNeighbors !== false,
+          crafts: settings.fCrafts !== false,
           events: settings.fEvents !== false,
-          eventSignIn: settings.fEvents !== false && !careful,
+          eventSignIn: settings.fEvents !== false,
           machineSwitch: settings.fMachineSwitch !== false
         },
         farm: agent ? ALL : settings.farm || {}

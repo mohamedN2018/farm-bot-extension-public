@@ -715,7 +715,8 @@ async function deepScan(tabId) {
 
 // ---------- leftovers of the removed AI trainer ----------
 // Older versions kept a model key, a playbook and training state in storage, and two alarms. Remove them once.
-const OLD_AI_SETTINGS = ["llmOn", "llmKey", "llmProvider", "llmModel", "llmUrl", "playbook", "learn"];
+// (also the two switches of the careful mode, removed in 10.2.2)
+const OLD_AI_SETTINGS = ["llmOn", "llmKey", "llmProvider", "llmModel", "llmUrl", "playbook", "learn", "careful", "askInCareful"];
 async function dropOldTrainer() {
   await chrome.alarms.clear("strategist");
   await chrome.alarms.clear("trainer");
@@ -744,8 +745,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case "caps-scan": return capsScan(tabId);
       case "world-scan": return worldScan(tabId);
       case "farm": return farm(tabId, msg.action);
-      // ("first load" is the one reload a page opened before the extension needs: not a game that stopped)
-      case "reload-game": return msg.reason === "first load" ? reloadGame(sender.tab?.id, msg.reason) : stuckReload(sender.tab?.id, msg.reason || "out of sync");
+      // ("first load" is the one reload a page opened before the extension needs, "new day" the one the scout asks
+      // for when the game's day began on an old page: neither is a game that stopped)
+      case "reload-game": return msg.reason === "first load" || msg.reason === "new day" ? reloadGame(sender.tab?.id, msg.reason) : stuckReload(sender.tab?.id, msg.reason || "out of sync");
     }
   };
   run().then(

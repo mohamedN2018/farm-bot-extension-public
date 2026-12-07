@@ -3,7 +3,7 @@
 // Settings arrive from agent-bridge.js via window.postMessage; status goes back the same way.
 (() => {
   if (!/^apps-\d+\.apps\.fbsbx\.com$/i.test(location.hostname)) return;
-  const VERSION = 61;
+  const VERSION = 63;
   if (window.__farmBot && window.__farmBot.version >= VERSION) return;
   // an older engine is running (extension was updated without F5): shut it down and take over
   if (window.__farmBot) {
@@ -104,9 +104,9 @@
     const t0 = Date.now();
     holdUntil = t0 + maxMs + 15000;
     stopFlag = true;
-    while (busy && Date.now() - t0 < maxMs) await sleep(200);
+    while ((busy || scoutBusy) && Date.now() - t0 < maxMs) await sleep(200);
     stopFlag = false;
-    const saved = !busy && (await waitSaved(Math.max(1000, maxMs - (Date.now() - t0))));
+    const saved = !busy && !scoutBusy && (await waitSaved(Math.max(1000, maxMs - (Date.now() - t0))));
     if (!saved) holdUntil = 0; // not reloading after all: back to work
     return { saved, seen: saves.seen, inflight: saves.inflight };
   }
@@ -341,6 +341,21 @@
       await sleep(150);
     }
     return false;
+  }
+
+  // ---- the barn key ----
+  // The farmer and the scout work at the same time (7 Dec). Two things still go one at a time between them: what
+  // both take from the barn's spare stock (the farmer's selling; the scout's orders, market board and flower shop)
+  // and a move to another farm. Whoever holds the key finishes the step it is in and the other one waits; the
+  // scout gives the key back at its next step as soon as the farmer asks for it.
+  let barnHeld = false, barnAsked = 0;
+  const barnWanted = () => barnAsked > 0;
+  async function withBarn(f) {
+    barnAsked++;
+    try { for (let t = 0; barnHeld && t < 1200; t++) await sleep(150); } // (3 minutes at most: never stuck behind a lost key)
+    finally { barnAsked--; }
+    barnHeld = true;
+    try { return await f(); } finally { barnHeld = false; }
   }
 
   const dryMachine = () => {
@@ -783,7 +798,7 @@
       for (const m of r.materials) out.push({ food: Number(m.id), qty: (Number(m.qty) || 0) * BUFFER_FILLS, name, value: v, perHour: (Number(m.qty) || 0) / recipeHours(r) });
     }
     shopsWaiting = [...waiting];
-    // (crafting off, the careful default: nothing makes that product, so nothing eats its materials)
+    // (crafting switched off: nothing makes that product, so nothing eats its materials)
     const f = withFloral && feat("crafts") ? safe(() => floralTarget(s)) : null;
     if (f) for (const m of f.r.materials) out.push({ food: Number(m.id), qty: (Number(m.qty) || 0) * BUFFER_FILLS, name: f.name, value: f.value, perHour: (Number(m.qty) || 0) / f.hours });
     return out;
@@ -800,7 +815,7 @@
     const list = floralRecipes().map((r) => ({ r, margin: sellValue(r.product) - recipeCost(r) })).filter((x) => x.margin > 0).sort((a, b) => b.margin - a.margin);
     let made = 0, earned = 0, xp = 0;
     for (const x of list.slice(0, 15)) {
-      for (let k = 0; k < 20 && !stopped(); k++) {
+      for (let k = 0; k < 20 && !stopped() && !barnWanted(); k++) {
         const enough = x.r.materials.every((m) => {
           const q = storageQty(s.ctrl, m.id), id = Number(m.id);
           return q !== Infinity && q - (Number(m.qty) || 0) >= (other.has(id) ? Math.ceil(other.get(id) * STOCK_HOURS) : 0);
@@ -1184,7 +1199,11 @@
   let lastUnseenMsg = 0;
   const unseenFarms = () => (cfg.agent && cfg.scenes && cfg.scenes.on && Date.now() - engineAt < 30 * 60000
     ? ownedScenes().filter((id) => id !== currentScene() && !sceneKnow[id]) : []);
-  async function sellIfNeeded(s, done, wantCoins = 0) {
+  // (with the barn key: the scout's orders and crafts take from the same spare stock)
+  function sellIfNeeded(s, done, wantCoins = 0) {
+    return cfg.sell && cfg.sell.on ? withBarn(() => sellSpare(s, done, wantCoins)) : Promise.resolve();
+  }
+  async function sellSpare(s, done, wantCoins = 0) {
     if (!cfg.sell || !cfg.sell.on) return;
     const unseen = unseenFarms();
     if (unseen.length) {
@@ -1891,7 +1910,7 @@
     const now = serverNow();
     const orders = (safe(() => model.data) || []).filter((o) => o && o.hasData && Number(o.display_time || 0) <= now && safe(() => model.isEnough(o)));
     for (const o of orders) {
-      if (stopped()) return;
+      if (stopped() || barnWanted()) return;
       const cost = (o.exchange || []).reduce((a, x) => a + sellValue(x.itemId) * Number(x.num), 0);
       let coinsR = 0, itemsR = 0;
       for (const r of o.reward || []) {
@@ -1924,7 +1943,8 @@
     let opened = false;
     if (!safe(() => sc.shipOrderView.isInit())) { tryDo(() => sc.onOpen()); opened = true; await sleep(1500); }
     for (const { it, i } of todo) {
-      if (stopped()) break;
+      if (stopped() || barnWanted()) break;
+      if (it.finish || !canGive(s, it.id, Number(it.num), consumed, crops)) continue; // the farmer works meanwhile: the barn may have changed
       const name = itemCfg(it.id)?.name || it.id;
       step(`🚚 طلب السوق: ${name} ×${it.num} ← ${fmt(it.coins)} 🪙`, "orders");
       if (await tap(() => sc.onFinish(i, it, null, null, false))) {
@@ -1947,9 +1967,30 @@
   //    GF.inBoxModel.callServerSendwish([{giftId, ids}]), 50 neighbors a batch (FriendsModel.MAX_REQUEST_NUM)
   const ASK_ITEMS = [200655, 9004]; // سياج أبيض، فطيرة فراولة
   const NEED_FOR = ["ناقص لمكنة/حيوان", "ناقص للمخزن", "ناقص لمبنى"];
-  let lastInboxAt = 0, lastAskDay = -1, lastDailyAt = 0;
+  let lastInboxAt = 0, lastAskDay = -1, lastDailyAt = 0, boxWaitFrom = 0, askNote = "", askingNow = false, fullSaidDay = -1, askSentDay = -1;
   // the day every neighbor was asked is remembered with the farm memory (a reload must not start a second round)
-  const askedOn = (day) => { lastAskDay = day; lastMemSent = 0; };
+  const askedOn = (day) => { lastAskDay = day; lastMemSent = 0; safe(sendFarmMemory); };
+  // The game's own day starts at its server's midnight (ServerTime.todayZeroTime: 05:00 UTC, 07:00 in Egypt; read
+  // live 7 Dec), not at UTC midnight. The record of who was asked for a gift comes from the server once, with the
+  // page's login (InBoxModel.init -> callServerBoxlists(1)), and only grows after that: a page loaded before the
+  // day began still holds yesterday's record, with everybody in it, until it is loaded again.
+  const dayOff = () => { const z = Number(safe(() => g.ServerTime.todayZeroTime)) || 0; return z > 0 ? z % 86400 : 0; };
+  const gameDay = (t = serverNow()) => Math.floor((t - dayOff()) / 86400);
+  // (the day the page logged in on is the one the server gave it then: todayZeroTime is set at login and never again)
+  const pageDay = () => { const z = Number(safe(() => g.ServerTime.todayZeroTime)) || 0; return z > 0 ? gameDay(z) : gameDay(serverNow() - performance.now() / 1000); };
+  // Today's round waits for a reload, and none came for an hour and a half after the game's day began (the daily
+  // reload is set to another hour, or it loaded the page a moment before the day turned): one reload asked for by
+  // the scout itself, only while the daily reload switch is on, and only for a page that is itself older than that
+  // (a fresh page never asks again). What was tapped is saved first.
+  let newDayTryAt = 0;
+  async function newDayReload() {
+    if (askNote !== "reload" || !cfg.dayReload || !cfg.botOn || manual) return;
+    if (performance.now() < 90 * 60000 || serverNow() - (gameDay() * 86400 + dayOff()) < 90 * 60 || Date.now() - newDayTryAt < 10 * 60000) return;
+    newDayTryAt = Date.now();
+    decide("🔄 يوم اللعبة بدأ والصفحة لسه من اليوم اللي فات — إعادة تحميل واحدة علشان طلبات الجيران بتاعة النهارده تتبعت");
+    const r = await settle(60000);
+    if (r && r.saved) { step("🔄 إعادة تحميل لليوم الجديد...", "reload"); send("reload", { reason: "new day" }); }
+  }
   // daily login gift: the popup the game opens after a refresh
   function dailyGift(done) {
     const dc = findInstance("DailyRewardController"), dv = dc && dc.dailyRewardView;
@@ -1973,6 +2014,15 @@
     // 1) daily login gift
     dailyGift(done);
     if (!ib || typeof ib.callServerAllAccept !== "function") return;
+    // The game's login call brings the mail and the record of who was asked today. Nothing is done here before its
+    // answer is in (ib.boxData is set by it): a round sent without the record would ask every neighbor a second
+    // time. If the answer never came (lost on a slow load), the same call is made once more.
+    if (!ib.boxData) {
+      askNote = "login";
+      boxWaitFrom = boxWaitFrom || Date.now();
+      if (Date.now() - boxWaitFrom > 90000) { boxWaitFrom = Date.now(); safe(() => ib.callServerBoxlists(1)); }
+      return;
+    }
     // 2) inbox
     if (Date.now() - lastInboxAt >= 5 * 60000) {
       lastInboxAt = Date.now();
@@ -1992,9 +2042,14 @@
     // 3) ask the neighbors (once a day each: the game's history says who was asked today). What is asked for
     //    comes from askPlan: what machines and habitats wait for, then the warehouses and the other buildings, then
     //    the free gifts under their minimum, then the player's items.
-    const day = Math.floor(serverNow() / 86400);
+    //    When (7 Dec, the player's order): as soon as the game is loaded on a new day, next to the farmer's work and
+    //    not after it. The round needs today's record, so a page from before the day began waits for its reload
+    //    (the daily one); the bot never decides by itself that a day is over.
+    const day = gameDay();
     const wi = safe(() => g.GF.friendsController.wishInfo), fm = safe(() => g.GF.friendsController.model);
+    askNote = "";
     if (feat("askNeighbors") && day !== lastAskDay && wi && fm && typeof ib.callServerSendwish === "function" && lastInboxAt) {
+      if (pageDay() !== day) { askNote = "reload"; return; }
       // Who was asked today, from the game's own record. Its list (getUserIdList) can't be trusted alone: every
       // inbox refresh empties it (callServerBoxlists(0) answers without the history and the game loads that
       // "undefined" into the list; seen live 6 Dec: 2,209 asked, the list empty five minutes later). The
@@ -2004,27 +2059,41 @@
       const me = String(safe(() => lm().AppData.uid) || "");
       // every neighbor, active or not; whoever a stopped round missed gets it on the next one
       const pool = [...(safe(() => fm.allNeighbors) || []), ...(safe(() => fm.activeNeighbors) || [])];
-      const uids = [...new Set(pool.map((u) => String(safe(() => u.uid) || "")))].filter((u) => u && u !== me && !askedList.has(u) && !askedDict[u]);
-      if (!uids.length) askedOn(day);
+      const all = [...new Set(pool.map((u) => String(safe(() => u.uid) || "")))].filter((u) => u && u !== me);
+      if (!all.length) return; // the neighbors aren't loaded yet
+      const uids = all.filter((u) => !askedList.has(u) && !askedDict[u]);
+      // Today's record already has everybody. After the bot's own requests of today (a round that was cut and went
+      // on): the day is done. Otherwise it was sent by hand, or by another browser of the same account: nothing to
+      // send, and the day stays open (only a round the bot sent itself closes it).
+      if (!uids.length && askSentDay === day) askedOn(day);
+      else if (!uids.length && fullSaidDay !== day) {
+        fullSaidDay = day;
+        decide(`🙏 اللعبة مسجّلة إن كل الجيران (${all.length}) اتطلب منهم النهارده — مفيش طلبات تتبعت`);
+      }
       const asks = uids.length ? askPlan(uids.length, day) : [];
       let sent = 0, at = 0, failed = false;
       const said = [];
-      for (const a of asks) {
-        const part = uids.slice(at, at + a.n);
-        at += part.length;
-        let got = 0;
-        for (let i = 0; i < part.length && !stopped() && !failed; i += 50) {
-          const batch = part.slice(i, i + 50);
-          if (!tryDo(() => { wi.addUsers(batch); ib.callServerSendwish([{ giftId: a.id, ids: batch }]); })) { failed = true; break; }
-          got += batch.length;
-          await sleep(jitter(1500));
+      if (asks.length) step(`🙏 بيطلب من ${uids.length} جار`, "social");
+      askingNow = asks.length > 0; // (the farmer doesn't move to another farm in the middle of a round, see loop)
+      try {
+        for (const a of asks) {
+          const part = uids.slice(at, at + a.n);
+          at += part.length;
+          let got = 0;
+          for (let i = 0; i < part.length && !stopped() && !failed; i += 50) {
+            const batch = part.slice(i, i + 50);
+            if (!tryDo(() => { wi.addUsers(batch); ib.callServerSendwish([{ giftId: a.id, ids: batch }]); })) { failed = true; break; }
+            got += batch.length;
+            await sleep(jitter(1500));
+          }
+          sent += got;
+          if (got) said.push(`${a.name} من ${got}${a.why === "need" ? ` (${NEED_FOR[a.rank] || NEED_FOR[2]})` : a.why === "fill" ? ` (عندك ${a.have})` : ""}`);
+          if (failed || stopped()) break;
         }
-        sent += got;
-        if (got) said.push(`${a.name} من ${got}${a.why === "need" ? ` (${NEED_FOR[a.rank] || NEED_FOR[2]})` : a.why === "fill" ? ` (عندك ${a.have})` : ""}`);
-        if (failed || stopped()) break;
-      }
+      } finally { askingNow = false; }
       if (uids.length && !failed && !stopped() && sent >= asks.reduce((a, x) => a + x.n, 0)) askedOn(day);
       if (sent) {
+        askSentDay = day;
         add(done, "social");
         status.asks = { at: Date.now(), sent, items: asks.slice(0, 12).map((a) => ({ name: a.name, why: a.why, rank: a.rank, n: a.n })) };
         decide(`🙏 طلبت من ${sent} جار: ${said.slice(0, 8).join("، ")}${said.length > 8 ? ` و${said.length - 8} صنف كمان` : ""}`);
@@ -2112,17 +2181,19 @@
     const fm = safe(() => g.GF.friendsController.model), me = String(safe(() => lm().AppData.uid) || "");
     const pool = new Set([...(safe(() => fm.allNeighbors) || []), ...(safe(() => fm.activeNeighbors) || [])].map((u) => String(safe(() => u.uid) || "")).filter((u) => u && u !== me)).size;
     if (!pool) return null;
-    const day = Math.floor(serverNow() / 86400), when = day === lastAskDay ? day + 1 : day;
-    return { neighbors: pool, tomorrow: when !== day, items: askPlan(pool, when).slice(0, 12).map((a) => ({ name: a.name, why: a.why, rank: a.rank, n: a.n })) };
+    const day = gameDay(), when = day === lastAskDay ? day + 1 : day;
+    return { neighbors: pool, tomorrow: when !== day, wait: when === day ? askNote : "", items: askPlan(pool, when).slice(0, 12).map((a) => ({ name: a.name, why: a.why, rank: a.rank, n: a.n })) };
   }
 
   // ---------- the second agent: the scout ----------
   // The farmer (planting, harvesting, animals, machines, selling) is everything above. The scout takes the rest
-  // of the game between the farmer's rounds: the market board, the NPC orders, the gift box, the inbox and the
-  // neighbors, the events it knows, the greenery of the water farm and what buildings wait for. One account has
-  // one pair of hands, so the two never tap at the same time: the scout works at the end of a farmer's round.
+  // of the game: the inbox and the neighbors, the gift box, the events it knows, the NPC orders, the market board,
+  // the flower shop, the greenery of the water farm and what buildings wait for. It has its own loop next to the
+  // farmer's (7 Dec, the player's order; until then it only worked at the end of a farmer's round, and a long
+  // round — a morning's worth of ripe fields — kept the day's neighbor requests waiting). Its desk work talks to
+  // the server only and never waits for the farmer; what takes from the barn goes with the barn key (see withBarn).
   // It also writes what it saw to status.scout (popup: 🔭), with the things only the player can do.
-  let scoutAt = 0, scoutSaid = "", lastGreen = null;
+  let scoutAt = 0, scoutSaid = "", lastGreen = null, scoutBusy = false, scoutRunning = false;
   function marketReport(s) {
     const model = safe(() => g.GF.shipOrderModel), data = safe(() => model.shiporders.data) || [];
     if (!model || !data.length) return null;
@@ -2155,7 +2226,7 @@
     const gm = safe(() => g.GF.gooseController.gooseModel || g.GF.gooseController.model);
     if (gm && safe(() => gm.data)) events.push({ name: "🪿 الوزة الذهبية", note: `أكل ذهبي: ${fmt(Number((safe(() => lm().AppData.gifts) || {})[Number(safe(() => gm.food_id))]) || 0)}` });
     const hm = safe(() => g.GF.halloweenEvent2020Controller.selfModel);
-    if (hm && safe(() => hm.data) && !safe(() => hm.isEnd)) events.push({ name: "🎃 حدث الخريف", note: feat("eventSignIn") ? "تسجيل الدخول اليومي شغال" : "تسجيل الدخول مقفول (الوضع الحذر)" });
+    if (hm && safe(() => hm.data) && !safe(() => hm.isEnd)) events.push({ name: "🎃 حدث الخريف", note: feat("eventSignIn") ? "تسجيل الدخول اليومي شغال" : "تسجيل الدخول مقفول (مفتاح الأحداث)" });
     const tm = safe(() => findInstance("TradeOrderController").tradeOrderModel);
     const trade = (safe(() => tm.data) || []).filter((o) => o && o.hasData).length;
     const low = safe(() => giftsLow()) || [];
@@ -2163,15 +2234,23 @@
       // (what the neighbors can be asked for comes first: with a dozen habitats each waiting for one bought piece,
       // the popup's "asked from the neighbors" line never got an item; seen live 6 Dec)
       build: [...build.filter((x) => x.askable), ...build.filter((x) => !x.askable)].slice(0, 12).map((x) => ({ name: x.name, missing: x.missing, askable: x.askable, rank: x.rank, for: x.for[0] })),
-      gifts: { min: askMin(), low: low.length, lowest: low.slice(0, 6).map((x) => ({ name: x.name, have: x.have })), asking: feat("askNeighbors"), last: status.asks || null, next: safe(() => askPreview()) || null } };
+      gifts: { wait: feat("askNeighbors") ? askNote : "", dayStart: dayOff(), min: askMin(), low: low.length, lowest: low.slice(0, 6).map((x) => ({ name: x.name, have: x.have })), asking: feat("askNeighbors"), last: status.asks || null, next: safe(() => askPreview()) || null } };
   }
-  async function scoutRound(s, done) {
-    try { await tradeOrders(s, done); } catch (e) { warn("الطلبات: " + String(e && e.message).slice(0, 60)); }
-    try { await shipOrders(s, done); } catch (e) { warn("السوق: " + String(e && e.message).slice(0, 60)); }
-    try { await claimGiftCoins(done); } catch (e) { warn("الهدايا: " + String(e && e.message).slice(0, 60)); }
-    try { await socialChores(done); } catch (e) { warn("البريد والطلبات: " + String(e && e.message).slice(0, 60)); }
-    try { await craftFloral(scan() || s, done); } catch (e) { warn("تنسيق الزهور: " + String(e && e.message).slice(0, 60)); }
-    try { await eventChores(done); } catch (e) { warn("الأحداث: " + String(e && e.message).slice(0, 60)); }
+  async function scoutRound(done) {
+    const chore = async (name, f) => { try { await f(); } catch (e) { warn(name + ": " + String(e && e.message).slice(0, 60)); } };
+    const farm = () => { const now = scan(); return now && now.ctrl ? now : null; };
+    const inBarn = (f) => withBarn(async () => { const now = farm(); if (now && !stopped()) await f(now); });
+    // desk work first (the server only: nothing of it touches the farm or the barn), and the neighbors before
+    // everything else: a new day's requests go out as soon as the game is loaded
+    await chore("البريد والطلبات", () => socialChores(done));
+    await chore("الهدايا", () => claimGiftCoins(done));
+    await chore("الأحداث", () => eventChores(done));
+    // what takes from the barn: one at a time with the farmer's selling and farm changes
+    await chore("الطلبات", () => inBarn((now) => tradeOrders(now, done)));
+    await chore("السوق", () => inBarn((now) => shipOrders(now, done)));
+    await chore("تنسيق الزهور", () => inBarn((now) => craftFloral(now, done)));
+    const s = farm();
+    if (!s) return;
     // once a minute; sooner on the water farm while the greenery crop isn't known yet (it can only be worked
     // out there, and a short visit right after a report on another farm would leave the popup without it)
     const noPick = !lastGreen && greenWanted() && Number(safe(() => FS().SCENE_WATER)) === currentScene();
@@ -2184,6 +2263,22 @@
     const say = rep.todo.join(" • ");
     if (say && say !== scoutSaid) decide(`🔭 الكشّاف: ${say}`);
     scoutSaid = say;
+  }
+  // the scout's own loop: a round every 10 seconds while the bot is on (the same rest hours and pause as the farmer)
+  async function scoutLoop() {
+    if (scoutRunning) return;
+    scoutRunning = true;
+    try {
+      while (cfg.botOn && !disposed) {
+        if (cfg.agent && !manual && !restReason() && stage() && atHome() && gameLoaded() && Date.now() >= holdUntil && safe(() => scan().ctrl)) {
+          scoutBusy = true;
+          try { await scoutRound(emptyTotals()); } catch (e) { warn("الكشّاف: " + String(e && e.message).slice(0, 60)); }
+          finally { scoutBusy = false; }
+          try { await newDayReload(); } catch (e) { /* the next round tries again */ }
+        }
+        await sleep(10000);
+      }
+    } finally { scoutRunning = false; }
   }
 
   // ---- time-limited events, free parts only (read from the live game, 17 Oct) ----
@@ -2980,8 +3075,9 @@
     if (!only && cfg.agent) {
       s = scan() || s;
       try { await fertilize(s, done); } catch (e) { warn("السماد: " + String(e && e.message).slice(0, 60)); }
-      // the farmer's round is over: the scout takes its turn (orders, market, gifts, inbox, neighbors, events)
-      try { await scoutRound(s, done); } catch (e) { warn("الكشّاف: " + String(e && e.message).slice(0, 60)); }
+      // a round started by hand with the bot off: the scout's own loop isn't running, so it takes its turn here
+      // (with the bot on it works next to the farmer all the time: scoutLoop)
+      if (!scoutRunning) { try { await scoutRound(done); } catch (e) { warn("الكشّاف: " + String(e && e.message).slice(0, 60)); } }
     }
     if (!only || only === "Sell") {
       const now = scan() || s;
@@ -3205,7 +3301,9 @@
           try {
             await cycle(null);
             safe(() => autoFocus(scan()));
-            if (cfg.botOn && !restReason()) await maybeSwitchScene(status.lastScene);
+            // (with the barn key: never while the scout is in the middle of an order; and not in the middle of the
+            // day's neighbor round, which stops when the farm changes)
+            if (cfg.botOn && !restReason() && !askingNow) await withBarn(() => maybeSwitchScene(status.lastScene));
           } catch (e) { warn("خطأ: " + String(e && e.message).slice(0, 80)); }
           finally { busy = false; }
         }
@@ -3276,7 +3374,7 @@
     }
     safe(applyFps);
     status.on = !!cfg.botOn;
-    if (cfg.botOn && !wasOn) loop();
+    if (cfg.botOn && !wasOn) { loop(); scoutLoop(); }
     if (!cfg.botOn && wasOn) stopFlag = true;
     overlay();
     post();

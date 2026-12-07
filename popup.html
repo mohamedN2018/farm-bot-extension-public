@@ -66,7 +66,7 @@
     </div>
     <h3>📋 الخطة دلوقتي</h3>
     <div id="planInfo" class="muted small">—</div>
-    <h3>🔭 الكشّاف (الوكيل التاني: السوق، الطلبات، الجيران، الأحداث، الخضرة)</h3>
+    <h3>🔭 الكشّاف (الوكيل التاني، شغال جنب الفلاح: الجيران، البريد، السوق، الطلبات، الأحداث، الخضرة)</h3>
     <div id="scoutInfo" class="muted small">—</div>
     <div class="stats">
       <div class="stat"><b id="bCoins">—</b><span>فلوسك</span></div>
@@ -230,10 +230,11 @@
     <h3>🛟 يكمّل لوحده</h3>
     <label class="row-toggle">لو اللعبة اتقفلت أو علّقت يفتحها تاني
       <span class="switch"><input type="checkbox" id="watchdog" checked /><span class="slider"></span></span></label>
-    <label class="row-toggle">🎁 يعمل إعادة تحميل كل يوم عشان هدية تسجيل الدخول
+    <label class="row-toggle">🎁 يعمل إعادة تحميل كل يوم عشان هدية تسجيل الدخول وطلبات الجيران
       <span class="switch"><input type="checkbox" id="dailyReloadOn" checked /><span class="slider"></span></span></label>
     <label class="row-toggle">الساعة
       <span class="num-wrap"><input type="time" id="dailyReload" value="08:00" /></span></label>
+    <p class="muted small">طلبات الجيران بتاعة اليوم بتتبعت أول ما اللعبة تحمّل بعد الإعادة دي، من غير ما تستنى الزرع والمكن.</p>
     <p class="muted small">خلّي اللعبة في شباك لوحدها ومتصغّرهوش — كروم بيبطّأ التابات المخفية.</p>
 
     <h3>🎯 الهدف</h3>
@@ -262,13 +263,6 @@
       لما الخضرة تكفي، الأرض بترجع للأربح. التوسيع نفسه بإيدك: الوكيل مابيصرفش خضرة.</p>
 
 
-    <h3>🛡 الوضع الحذر</h3>
-    <label class="row-toggle">يشتغل بسرعة لاعب عادي، وبزراير اللعبة نفسها بس
-      <span class="switch"><input type="checkbox" id="careful" checked /><span class="slider"></span></span></label>
-    <p class="muted small">وهو شغال: السرعة "عادي" مهما اخترت تحت، ومابيصنعش في محل تنسيق الزهور، ومابيسجّلش دخول حدث الخريف،
-      ومابيبعتش طلبات للجيران. التلاتة دول الإضافة بتكمّل الطلب فيهم بنفسها بدل زرار اللعبة، فهم أول حاجة ممكن تبوظ لو اللعبة اتحدّثت.
-      ده بيقلّل الخطر ومابيلغيهوش: أي بوت ممكن يتكشف، ومفيش ضمان ضد الحظر.</p>
-
     <h3>🚀 إمكانيات الوكيل</h3>
     <label class="row-toggle">🫙 يفضّي المجفف لوحده (يبيع المائي، وينشّف اللي المكن محتاجاه)
       <span class="switch"><input type="checkbox" id="fDryer" checked /><span class="slider"></span></span></label>
@@ -280,11 +274,9 @@
       <span class="switch"><input type="checkbox" id="fAskNeighbors" checked /><span class="slider"></span></span></label>
     <label class="row-toggle">🙏 يطلب لحد ما يبقى في الهدايا من كل صنف (0 = مايطلبش للاكتفاء)
       <span class="num-wrap"><input type="number" id="askMin" min="0" step="50" value="100" /></span></label>
-    <label class="row-toggle">🙏 يسمح بطلبات الجيران حتى والوضع الحذر شغال (الباقي يفضل مقفول)
-      <span class="switch"><input type="checkbox" id="askInCareful" /><span class="slider"></span></span></label>
-    <label class="row-toggle">💐 المحلات: يزرع خامات المحلات الأوتوماتيك (الحلويات، التجميل، المائي) ويصنع في محل تنسيق الزهور لما يكسب (الصناعة مقفولة في الوضع الحذر)
+    <label class="row-toggle">💐 المحلات: يزرع خامات المحلات الأوتوماتيك (الحلويات، التجميل، المائي) ويصنع في محل تنسيق الزهور لما يكسب
       <span class="switch"><input type="checkbox" id="fCrafts" checked /><span class="slider"></span></span></label>
-    <label class="row-toggle">🎃 الأحداث (الأجزاء الببلاش بس): يأكّل الوزة الذهبية ويكسر البيض، وتسجيل دخول حدث الخريف (التسجيل مقفول في الوضع الحذر)
+    <label class="row-toggle">🎃 الأحداث (الأجزاء الببلاش بس): يأكّل الوزة الذهبية ويكسر البيض، وتسجيل دخول حدث الخريف
       <span class="switch"><input type="checkbox" id="fEvents" checked /><span class="slider"></span></span></label>
     <label class="row-toggle">🔁 يغيّر منتج المكن للي المزرعة محتاجاه أو الأربح
       <span class="switch"><input type="checkbox" id="fMachineSwitch" checked /><span class="slider"></span></span></label>
@@ -318,7 +310,6 @@
       <span class="seg" id="botSpeed">
         <button data-v="turbo">🚀 أقصى</button><button data-v="fast">⚡ سريع</button><button data-v="normal">🐢 عادي</button>
       </span></label>
-    <p class="muted small" id="speedNote" hidden>🛡 الوضع الحذر شغال: السرعة "عادي" دلوقتي.</p>
 
     <h3>اختصارات</h3>
     <p class="muted"><kbd>Alt+Shift+F</kbd> دورة كاملة &nbsp; <kbd>Alt+Shift+S</kbd> إيقاف</p>

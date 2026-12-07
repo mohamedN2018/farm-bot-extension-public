@@ -203,7 +203,11 @@ function renderBrain(st) {
     for (const e of sc.events || []) lines.push(`${e.name}: ${e.note}`);
     const gf = sc.gifts;
     if (gf) {
-      lines.push(`🙏 طلبات الجيران: ${gf.asking ? "شغالة" : "مقفولة (الوضع الحذر أو المفتاح)"} • ${gf.low} صنف تحت ${gf.min} في الهدايا` + (gf.lowest.length ? ` (${gf.lowest.map((x) => `${x.name} ${x.have}`).join("، ")})` : ""));
+      lines.push(`🙏 طلبات الجيران: ${gf.asking ? "شغالة" : "مقفولة (من الإعدادات)"} • ${gf.low} صنف تحت ${gf.min} في الهدايا` + (gf.lowest.length ? ` (${gf.lowest.map((x) => `${x.name} ${x.have}`).join("، ")})` : ""));
+      // why today's round hasn't gone yet: the record of who was asked comes with the page's login
+      const dayAt = new Date((Number(gf.dayStart) || 0) * 1000).toLocaleTimeString("ar-EG", { hour: "numeric", minute: "2-digit" });
+      if (gf.asking && gf.wait === "reload") lines.push(`   ⏳ طلبات النهارده مستنية إعادة تحميل اللعبة (يوم اللعبة بيبدأ ${dayAt}، وسجل «مين اتطلب منه» بييجي مع التحميل)`);
+      else if (gf.asking && gf.wait === "login") lines.push("   ⏳ مستني رد اللعبة بسجل طلبات النهارده");
       if (gf.last) lines.push(`   آخر مرة: ${gf.last.sent} جار — ${gf.last.items.map((x) => `${x.name} ×${x.n}`).join("، ")}`);
       // the next round as the farm stands now, in the order it will be sent: machines and habitats, warehouses, other buildings, gifts, the player's items
       const tag = (x) => (x.why === "need" ? ["🐄 مكن/حيوانات", "📦 مخازن", "🧱 مباني"][x.rank] || "🧱 مباني" : x.why === "fill" ? "🎁 هدايا" : "⭐ اليومي");
@@ -371,11 +375,9 @@ if ($("devBridge")) {
 
 // ---------- selling / farms / watchdog settings ----------
 const NUM_SETTINGS = { sellKeepMin: 30, sellMaxEach: 500, sellReserve: 0, sceneMinMin: 3, sceneMaxMin: 20, goalCoins: 100000000, stockTarget: 5000, sellCashFloor: 2000000, sellBarnTrigger: 10000000, stockMax: 10000, focusLowPct: 20, campaignTarget: 6000, planGrowPct: 10, planBankPct: 50, greenGoal: 0, askMin: 100 };
-const BOOL_SETTINGS = { sellOn: true, sellSurplus: true, scenesOn: true, watchdog: true, dailyReloadOn: true, fOrders: true, fShipOrders: true, fFertilize: true, fDryer: true, fGiftCoins: true, fSocial: true, fCrafts: true, fEvents: true, fMachineSwitch: true, fAskNeighbors: true, careful: true, focusAuto: true, focusPause: false, planOn: true, waterGreen: true, askInCareful: false };
+const BOOL_SETTINGS = { sellOn: true, sellSurplus: true, scenesOn: true, watchdog: true, dailyReloadOn: true, fOrders: true, fShipOrders: true, fFertilize: true, fDryer: true, fGiftCoins: true, fSocial: true, fCrafts: true, fEvents: true, fMachineSwitch: true, fAskNeighbors: true, focusAuto: true, focusPause: false, planOn: true, waterGreen: true };
 for (const k in NUM_SETTINGS) $(k).onchange = (e) => saveSettings({ [k]: Math.max(0, Number(e.target.value) || 0) });
 for (const k in BOOL_SETTINGS) $(k).onchange = (e) => saveSettings({ [k]: e.target.checked });
-// careful mode decides the pace: say so next to the speed buttons
-const renderCareful = (settings) => { $("speedNote").hidden = settings.careful === false; };
 
 async function loadSellPlan() {
   const r = await send({ type: "farm", action: "sell-plan" });
@@ -471,7 +473,6 @@ chrome.storage.onChanged.addListener(async (ch, area) => {
     $("botOn").checked = botEnabled(settings);
     renderMode(settings.mode || "agent");
     renderFocus(settings.focus);
-    renderCareful(settings);
     if ((settings.seedId || "") !== currentSeedId) { currentSeedId = settings.seedId || ""; renderSeedCard(); }
   }
   if (ch.seedUsage) { seedUsage = usage; if (!$("seedSheet").hidden) renderSeeds(); }
@@ -647,7 +648,6 @@ $("worldScan").onclick = () => saveReport("world-scan", "family-farm-world.json"
   renderDev(settings);
   for (const k in BOOL_SETTINGS) $(k).checked = settings[k] ?? BOOL_SETTINGS[k];
   renderFocus(settings.focus);
-  renderCareful(settings);
   renderTrack();
   $("restOn").checked = settings.restOn !== false;
   if (settings.restFrom) $("restFrom").value = settings.restFrom;
